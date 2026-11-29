@@ -631,7 +631,7 @@ impl App {
             data_dir,
             api: None,
             api_control: None,
-            queue: Queue::default(),
+            queue: Queue::with_collapsed_packages(preferences.collapsed_packages.clone()),
             strings,
             renderer: preferences.renderer,
             #[cfg(windows)]
@@ -1315,6 +1315,8 @@ impl App {
                     self.queue.collapsed.insert(id);
                 }
                 self.queue.rebuild();
+                self.preferences.collapsed_packages = self.queue.collapsed.clone();
+                return self.save_preferences();
             }
             Message::Scrolled { offset, height } => {
                 self.offset = offset;

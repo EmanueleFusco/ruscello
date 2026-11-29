@@ -35,6 +35,7 @@ pub(crate) mod test_util;
 
 use std::{
     any::{Any, TypeId},
+    collections::HashSet,
     io::IoSlice,
     path::Path,
 };
@@ -55,9 +56,12 @@ pub trait StorageFactory: Send + Sync + Any {
         &self,
         shared: &ManagedTorrentShared,
         metadata: &TorrentMetadata,
+        only_files: Option<&[usize]>,
     ) -> anyhow::Result<Self::Storage> {
         let mut storage = self.create(shared, metadata)?;
         storage.init(shared, metadata)?;
+        let selection = only_files.map(|ids| ids.iter().copied().collect());
+        storage.set_file_selection(selection.as_ref())?;
         Ok(storage)
     }
 
@@ -187,6 +191,20 @@ pub trait TorrentStorage: Send + Sync {
         Ok(size)
     }
 
+    /// Whether a read failure at one file offset can be followed by a readable range.
+    fn has_disjoint_file_ranges(&self, _file_id: usize) -> bool {
+        false
+    }
+
+    /// Update the files written as ordinary outputs.
+    fn set_file_selection(&self, _files: Option<&HashSet<usize>>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn remove_auxiliary_files(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Remove a file from the storage. If not supported, or it doesn't matter, just return Ok(())
     fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()>;
 
@@ -226,6 +244,18 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
         bufs: [IoSlice<'_>; 2],
     ) -> anyhow::Result<usize> {
         (**self).pwrite_all_vectored(file_id, offset, bufs)
+    }
+
+    fn has_disjoint_file_ranges(&self, file_id: usize) -> bool {
+        (**self).has_disjoint_file_ranges(file_id)
+    }
+
+    fn set_file_selection(&self, files: Option<&HashSet<usize>>) -> anyhow::Result<()> {
+        (**self).set_file_selection(files)
+    }
+
+    fn remove_auxiliary_files(&self) -> anyhow::Result<()> {
+        (**self).remove_auxiliary_files()
     }
 
     fn remove_file(&self, file_id: usize, filename: &Path) -> anyhow::Result<()> {

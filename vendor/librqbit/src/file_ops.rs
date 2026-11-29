@@ -148,7 +148,7 @@ impl<'a> FileOps<'a> {
                 current_file.mark_processed_bytes(to_read_in_file as u64);
 
                 if current_file.is_broken {
-                    // no need to read.
+                    some_files_broken = true;
                     continue;
                 }
 
@@ -194,7 +194,8 @@ impl<'a> FileOps<'a> {
                         "error reading from file {} ({:?}) at {}: {:#}",
                         current_file.index, current_file.fi.relative_filename, pos, &err
                     );
-                    current_file.is_broken = true;
+                    current_file.is_broken =
+                        !self.files.has_disjoint_file_ranges(current_file.index);
                     some_files_broken = true;
                 }
             }

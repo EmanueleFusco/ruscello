@@ -114,6 +114,12 @@ seeding, with an uncapped concurrent download, and with a capped concurrent down
 cap while a block waits for tokens. Upload counters count torrent data sent to peers. TCP and µTP acknowledgments,
 BitTorrent control messages, and other traffic counted by OS network monitors are outside the payload cap.
 
+The selective BitTorrent regression checks the exact bytes sent by a local seeder for three selections
+in a four-file torrent with shared pieces. It verifies which files are created, the result of a forced
+hash check after restart, promotion of boundary data when expanding selection, and cleanup on deletion.
+The desktop regressions rebuild the queue view with its widget cache, reopen saved package state, and
+check that deselecting an HTTP LinkGrabber candidate leaves it out of the queue and transfer requests.
+
 The BitTorrent transport regression uses a TCP listener that accepts a socket without completing the
 peer handshake and a UDP relay that drops the first two µTP SYNs. It checks that retransmissions
 keep the connection ID and sequence number, then exercises pause and resume under a one-peer budget.

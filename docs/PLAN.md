@@ -221,6 +221,7 @@ engine restart mid-run → all resumed and completed). Zero `unwrap()` on runtim
 - [x] **M3.7** Light/dark theme (follows OS with manual override), bundled Inter font, Lucide icons (ISC) as icon font;
       **i18n with `fluent` supporting both English (`en`) and Italian (`it`) from day one, switchable at runtime in Settings**.
 - [x] **M3.8** Headless GUI tests with `iced_test` covering primary workflows + view snapshots.
+- [x] Preserve queue scroll position when opening row actions and restore package expansion across desktop restarts.
 - [x] Queue rate columns are separate and resizable. Row actions open at the pointer, and desktop bandwidth controls use sliders with KiB/s entry.
 
 ### Definition of Done — M3
@@ -245,6 +246,7 @@ English and Italian, and experience ~0% idle CPU with zero UI thread blocking.
   - [x] Keep macOS UDP discovery alive through temporary address and routing errors.
   - [x] Keep shared BitTorrent UDP receivers alive on Windows when a remote peer's port becomes unreachable.
   - [x] Bind a common port for both requested BitTorrent transports and handle an occupied UDP port without silently dropping µTP.
+  - [x] Keep shared piece fragments out of unselected files across restarts and selection changes. See [ADR-0015](adr/0015-selective-torrent-boundary-storage.md).
   - [x] Honor sub-block rate limits and live limit changes. Cover TCP and µTP uploads in seeding and concurrent download scenarios with loopback peers.
   - [ ] Verify remote qBittorrent peers in both directions and native macOS wake recovery.
 - [x] **M4.4** Details tabs: files with priorities, peers, trackers, piece map bar, speeds; "Force recheck".

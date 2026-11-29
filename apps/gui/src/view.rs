@@ -123,46 +123,37 @@ pub(crate) fn main(app: &App) -> Element<'_, Message> {
         .padding(ROOT_PADDING)
         .width(Fill)
         .height(Fill);
-    if let Some((target, pos)) = app.text_menu {
-        anchored_menu(
-            root.into(),
-            text_context_menu(app, target),
-            pos,
-            Message::CloseTextMenu,
-        )
+    // Keep the queue's widget tree in the same stack layer as menus open and close.
+    let layers = stack![root].width(Fill).height(Fill);
+    let menu = if let Some((target, pos)) = app.text_menu {
+        Some((text_context_menu(app, target), pos, Message::CloseTextMenu))
     } else if let Some(pos) = app.menu {
         let (menu, pos) = context_menu(app, pos);
-        anchored_menu(root.into(), menu, pos, Message::CloseMenu)
+        Some((menu, pos, Message::CloseMenu))
     } else {
-        root.into()
+        None
+    };
+    if let Some((menu, pos, close)) = menu {
+        layers
+            .push(widget::opaque(
+                mouse_area(space::horizontal().width(Fill).height(Fill))
+                    .on_press(close.clone())
+                    .on_right_press(close),
+            ))
+            .push(
+                container(widget::opaque(menu))
+                    .padding(Padding {
+                        left: pos.x,
+                        top: pos.y,
+                        ..Padding::ZERO
+                    })
+                    .width(Fill)
+                    .height(Fill),
+            )
+            .into()
+    } else {
+        layers.into()
     }
-}
-
-fn anchored_menu<'a>(
-    root: Element<'a, Message>,
-    menu: Element<'a, Message>,
-    pos: Point,
-    close: Message,
-) -> Element<'a, Message> {
-    stack![
-        root,
-        widget::opaque(
-            mouse_area(space::horizontal().width(Fill).height(Fill))
-                .on_press(close.clone())
-                .on_right_press(close),
-        ),
-        container(widget::opaque(menu))
-            .padding(Padding {
-                left: pos.x,
-                top: pos.y,
-                ..Padding::ZERO
-            })
-            .width(Fill)
-            .height(Fill)
-    ]
-    .width(Fill)
-    .height(Fill)
-    .into()
 }
 
 fn toolbar(app: &App) -> Element<'_, Message> {
