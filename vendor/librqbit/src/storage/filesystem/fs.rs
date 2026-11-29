@@ -1,7 +1,9 @@
 use std::{
+    collections::HashSet,
     fs::OpenOptions,
     io::IoSlice,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Context;
@@ -14,10 +16,47 @@ use crate::{
 
 use crate::storage::{StorageFactory, TorrentStorage};
 
-use super::opened_file::OpenedFile;
+use super::{opened_file::OpenedFile, parts::PartFiles};
 
 #[derive(Default, Clone, Copy)]
 pub struct FilesystemStorageFactory {}
+
+#[derive(Clone)]
+pub struct PartFileStorageFactory {
+    directory: PathBuf,
+}
+
+impl PartFileStorageFactory {
+    /// Store request fragments for unselected files under this application-owned directory.
+    pub fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+}
+
+impl StorageFactory for PartFileStorageFactory {
+    type Storage = FilesystemStorage;
+
+    fn create(
+        &self,
+        shared: &ManagedTorrentShared,
+        metadata: &TorrentMetadata,
+    ) -> anyhow::Result<Self::Storage> {
+        let mut storage = FilesystemStorageFactory::default().create(shared, metadata)?;
+        let root = self.directory.join(shared.info_hash.as_string());
+        storage.parts = Some(Arc::new(PartFiles::open(root.clone(), metadata)?));
+        storage.part_directory = Some(root);
+        Ok(storage)
+    }
+
+    fn is_type_id(&self, type_id: std::any::TypeId) -> bool {
+        type_id == std::any::TypeId::of::<Self>()
+            || type_id == std::any::TypeId::of::<FilesystemStorageFactory>()
+    }
+
+    fn clone_box(&self) -> crate::storage::BoxStorageFactory {
+        self.clone().boxed()
+    }
+}
 
 impl StorageFactory for FilesystemStorageFactory {
     type Storage = FilesystemStorage;
@@ -30,6 +69,8 @@ impl StorageFactory for FilesystemStorageFactory {
         Ok(FilesystemStorage {
             output_folder: shared.options.output_folder.clone(),
             opened_files: Default::default(),
+            parts: None,
+            part_directory: None,
         })
     }
 
@@ -41,6 +82,8 @@ impl StorageFactory for FilesystemStorageFactory {
 pub struct FilesystemStorage {
     pub(crate) output_folder: PathBuf,
     pub(crate) opened_files: Vec<OpenedFile>,
+    parts: Option<Arc<PartFiles>>,
+    part_directory: Option<PathBuf>,
 }
 
 impl FilesystemStorage {
@@ -53,32 +96,74 @@ impl FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            parts: self.parts.clone(),
+            part_directory: self.part_directory.clone(),
         })
     }
 }
 
 impl TorrentStorage for FilesystemStorage {
     fn pread_exact(&self, file_id: usize, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
-        self.opened_files
-            .get(file_id)
-            .context("no such file")?
-            .lock_read()?
-            .pread_exact(offset, buf)
+        let file = self.opened_files.get(file_id).context("no such file")?;
+        match &self.parts {
+            Some(parts) => parts.read(file_id, file, offset, buf),
+            None => file.lock_read()?.pread_exact(offset, buf),
+        }
+    }
+
+    fn has_disjoint_file_ranges(&self, file_id: usize) -> bool {
+        self.parts
+            .as_ref()
+            .is_some_and(|parts| parts.is_fragmented(file_id))
+    }
+
+    fn set_file_selection(&self, selected: Option<&HashSet<usize>>) -> anyhow::Result<()> {
+        if let Some(parts) = &self.parts {
+            parts.select(selected, &self.opened_files)?;
+        }
+        Ok(())
+    }
+
+    fn remove_auxiliary_files(&self) -> anyhow::Result<()> {
+        if let Some(path) = &self.part_directory {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
     fn sparse_file_layout(&self, file_id: usize) -> Option<crate::storage::SparseFileLayout> {
+        if self.has_disjoint_file_ranges(file_id) {
+            return None;
+        }
         let file = self.opened_files.get(file_id)?.lock_read().ok()?;
         super::sparse::query_allocated_ranges(&file)
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
         let of = self.opened_files.get(file_id).context("no such file")?;
-        of.ensure_open_for_write()?;
-        #[cfg(windows)]
-        return of.try_mark_sparse()?.pwrite_all(offset, buf);
-        #[cfg(not(windows))]
-        return of.lock_read()?.pwrite_all(offset, buf);
+        let write_output = |_: [IoSlice<'_>; 2]| {
+            of.ensure_open_for_write()?;
+            #[cfg(windows)]
+            of.try_mark_sparse()?.pwrite_all(offset, buf)?;
+            #[cfg(not(windows))]
+            of.lock_read()?.pwrite_all(offset, buf)?;
+            Ok(buf.len())
+        };
+        match &self.parts {
+            Some(parts) => parts.write(
+                file_id,
+                offset,
+                [IoSlice::new(buf), IoSlice::new(&[])],
+                write_output,
+            )?,
+            None => write_output([IoSlice::new(buf), IoSlice::new(&[])])?,
+        };
+        Ok(())
     }
 
     fn pwrite_all_vectored(
@@ -88,11 +173,17 @@ impl TorrentStorage for FilesystemStorage {
         bufs: [IoSlice<'_>; 2],
     ) -> anyhow::Result<usize> {
         let of = self.opened_files.get(file_id).context("no such file")?;
-        of.ensure_open_for_write()?;
-        #[cfg(windows)]
-        return of.try_mark_sparse()?.pwrite_all_vectored(offset, bufs);
-        #[cfg(not(windows))]
-        return of.lock_read()?.pwrite_all_vectored(offset, bufs);
+        let write_output = |bufs| {
+            of.ensure_open_for_write()?;
+            #[cfg(windows)]
+            return of.try_mark_sparse()?.pwrite_all_vectored(offset, bufs);
+            #[cfg(not(windows))]
+            return of.lock_read()?.pwrite_all_vectored(offset, bufs);
+        };
+        match &self.parts {
+            Some(parts) => parts.write(file_id, offset, bufs, write_output),
+            None => write_output(bufs),
+        }
     }
 
     fn remove_file(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
@@ -115,6 +206,8 @@ impl TorrentStorage for FilesystemStorage {
                 .map(|f| f.take_clone())
                 .collect::<anyhow::Result<Vec<_>>>()?,
             output_folder: self.output_folder.clone(),
+            parts: self.parts.clone(),
+            part_directory: self.part_directory.clone(),
         }))
     }
 

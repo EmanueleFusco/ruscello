@@ -1405,8 +1405,11 @@ impl Session {
                 minfo.clone(),
                 metadata.clone(),
                 only_files.clone(),
-                self.spawner
-                    .block_in_place(|| minfo.storage_factory.create_and_init(&minfo, &metadata))?,
+                self.spawner.block_in_place(|| {
+                    minfo
+                        .storage_factory
+                        .create_and_init(&minfo, &metadata, only_files.as_deref())
+                })?,
                 false,
             ));
             let handle = Arc::new(ManagedTorrent {
@@ -1527,6 +1530,9 @@ impl Session {
             (Ok(storage), true) => {
                 debug!("will delete files");
                 remove_files_and_dirs(&metadata.file_infos, &storage);
+                storage
+                    .remove_auxiliary_files()
+                    .context("removing torrent boundary data")?;
                 if removed.shared().options.output_folder != self.output_folder
                     && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
                 {
@@ -1657,7 +1663,9 @@ impl Session {
         handle: &ManagedTorrentHandle,
         only_files: &HashSet<usize>,
     ) -> anyhow::Result<()> {
-        handle.update_only_files(only_files)?;
+        self.spawner
+            .block_in_place_with_semaphore(|| handle.update_only_files(only_files))
+            .await?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
     }

@@ -837,10 +837,13 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn update_only_files(&self, only_files: &HashSet<usize>) -> anyhow::Result<()> {
-        let hns = self
-            .lock_write("update_only_files")
-            .get_pieces_mut()?
-            .update_only_files(&self.metadata.file_infos, only_files)?;
+        let hns = {
+            let mut state = self.lock_write("update_only_files");
+            self.files.set_file_selection(Some(only_files))?;
+            state
+                .get_pieces_mut()?
+                .update_only_files(&self.metadata.file_infos, only_files)?
+        };
         // With the state lock released. A dying peer holds its shard of the peer table
         // while it asks whether the torrent is finished (on_peer_died), so touching the
         // table under the state lock is the reverse order, and the two deadlock.

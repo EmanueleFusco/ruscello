@@ -762,6 +762,140 @@ async fn inspect_and_selective_file_download_with_details() -> TestResult {
 }
 
 #[tokio::test]
+async fn unaligned_selection_downloads_only_required_pieces_and_hides_boundary_bytes() -> TestResult
+{
+    use librqbit::{CreateTorrentOptions, ListenerOptions, Session, SessionOptions};
+
+    const PIECE: u64 = 32 * 1024;
+    let root = TempDir::new()?;
+    let fixture = root.path().join("shared");
+    std::fs::create_dir(&fixture)?;
+    let mut files = Vec::new();
+    for i in 0..4 {
+        let name = format!("file-{i}.bin");
+        let data = deterministic_bytes(7 + i, 50_000 + 173 * i as usize);
+        std::fs::write(fixture.join(&name), &data)?;
+        files.push((name, data));
+    }
+    let seed = Session::new_with_opts(
+        root.path().join("seed"),
+        SessionOptions {
+            dht: None,
+            disable_local_service_discovery: true,
+            listen: Some(ListenerOptions {
+                listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let (metainfo, seed_torrent) = seed
+        .create_and_serve_torrent(
+            &fixture,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+        )
+        .await?;
+    seed_torrent.wait_until_completed().await?;
+    let source = root.path().join("shared.torrent");
+    let bytes = metainfo.as_bytes()?.to_vec();
+    std::fs::write(&source, &bytes)?;
+    let peer = seed.listen_addr().ok_or("missing test seed")?;
+    let cancel = CancellationToken::new();
+
+    for (case, selected) in [vec![0], vec![1], vec![0, 3]].into_iter().enumerate() {
+        let profile = root.path().join(format!("profile-{case}"));
+        let state = profile.join("state");
+        let destination = profile.join("downloads");
+        let manager = TorrentManager::new(
+            state.clone(),
+            destination.clone(),
+            TorrentSettings::offline_ephemeral(),
+        )
+        .await?;
+        let inspected = manager
+            .inspect(&TorrentSource::File(source.clone()), vec![], &cancel)
+            .await?;
+        let id = DownloadId(1);
+        let mut request =
+            local_request(id, source.clone(), bytes.clone(), &destination, peer, None);
+        request.only_files = Some(selected.clone());
+        let before = seed_torrent.stats().uploaded_bytes;
+        let started = manager.start_or_resume(request.clone(), &cancel).await?;
+        let completed = poll_until(&manager, id, Duration::from_secs(12), |snapshot| {
+            matches!(snapshot.phase, TorrentPhase::Seeding)
+        })
+        .await?;
+        let details = manager.details(id).await?;
+
+        let mut pieces = std::collections::BTreeSet::new();
+        let mut offset = 0;
+        let mut selected_total = 0;
+        for file in &inspected.files {
+            let end = offset + file.length;
+            let path = started.completed_path.join(&file.path);
+            if selected.contains(&file.index) {
+                pieces.extend((offset / PIECE)..end.div_ceil(PIECE));
+                selected_total += file.length;
+                let (_, expected) = files
+                    .iter()
+                    .find(|(name, _)| file.path.ends_with(name))
+                    .ok_or("missing fixture")?;
+                assert_eq!(std::fs::read(&path)?, *expected);
+            } else {
+                assert!(!path.try_exists()?, "unexpected output {path:?}");
+                assert_eq!(details.files[file.index].downloaded_bytes, 0);
+            }
+            offset = end;
+        }
+        assert_eq!(completed.total_bytes, Some(selected_total));
+        assert_eq!(completed.downloaded_bytes, selected_total);
+        let expected: u64 = pieces
+            .iter()
+            .map(|index| (offset - index * PIECE).min(PIECE))
+            .sum();
+        assert!(expected > selected_total && expected < offset);
+        assert_eq!(seed_torrent.stats().uploaded_bytes - before, expected);
+        manager.shutdown().await;
+        drop(manager);
+
+        if case == 1 {
+            let manager = TorrentManager::new(
+                state.clone(),
+                destination.clone(),
+                TorrentSettings::offline_ephemeral(),
+            )
+            .await?;
+            let before_recheck = seed_torrent.stats().uploaded_bytes;
+            manager.force_recheck(request, &cancel).await?;
+            poll_until(&manager, id, Duration::from_secs(8), |snap| {
+                matches!(snap.phase, TorrentPhase::Seeding)
+            })
+            .await?;
+            assert_eq!(seed_torrent.stats().uploaded_bytes, before_recheck);
+
+            manager.set_only_files(id, vec![0, 1, 2, 3]).await?;
+            poll_until(&manager, id, Duration::from_secs(12), |snap| {
+                matches!(snap.phase, TorrentPhase::Seeding) && snap.downloaded_bytes == offset
+            })
+            .await?;
+            for (name, expected) in &files {
+                assert_eq!(std::fs::read(started.completed_path.join(name))?, *expected);
+            }
+            assert_eq!(seed_torrent.stats().uploaded_bytes - before, offset);
+            manager.remove(id, true).await?;
+            assert!(!state.join("parts").join(started.info_hash).try_exists()?);
+            manager.shutdown().await;
+        }
+    }
+    seed.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn magnet_http_torrent_url_and_restart_fastresume() -> TestResult {
     let seeder_dir = TempDir::new()?;
     let src_file = seeder_dir.path().join("archive.bin");

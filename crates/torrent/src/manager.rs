@@ -1033,7 +1033,33 @@ impl TorrentManager {
         let name = handle.name().or_else(|| entry.name.clone());
         let info_hash = Some(handle.info_hash().as_string());
         let output_folder = Some(handle.output_folder().to_path_buf());
-        let total_bytes = stats.total_bytes;
+        let only_files = handle.only_files();
+        let (total_bytes, downloaded_bytes) = only_files
+            .as_ref()
+            .and_then(|selected| {
+                handle
+                    .with_metadata(|meta| {
+                        let selected: HashSet<_> = selected.iter().copied().collect();
+                        meta.file_infos
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| selected.contains(index))
+                            .fold((0_u64, 0_u64), |(total, downloaded), (index, file)| {
+                                let have = stats
+                                    .file_progress
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .min(file.len);
+                                (
+                                    total.saturating_add(file.len),
+                                    downloaded.saturating_add(have),
+                                )
+                            })
+                    })
+                    .ok()
+            })
+            .unwrap_or((stats.total_bytes, stats.progress_bytes));
 
         let (piece_count, pieces_have) = handle
             .with_metadata(|meta| (meta.info.lengths().total_pieces(), 0u32))
@@ -1108,7 +1134,7 @@ impl TorrentManager {
                 || time_limit.is_some_and(|mins| seed_elapsed_secs >= mins.saturating_mul(60)));
 
         let eta_secs = if matches!(phase, TorrentPhase::Downloading) && dl_bps > 0 {
-            Some(total_bytes.saturating_sub(stats.progress_bytes) / dl_bps)
+            Some(total_bytes.saturating_sub(downloaded_bytes) / dl_bps)
         } else {
             None
         };
@@ -1125,7 +1151,7 @@ impl TorrentManager {
             phase,
             name,
             info_hash,
-            downloaded_bytes: stats.progress_bytes,
+            downloaded_bytes,
             uploaded_bytes: total_uploaded,
             total_bytes: Some(total_bytes),
             download_speed_bps: dl_bps,
@@ -1138,7 +1164,7 @@ impl TorrentManager {
             seeders_connected,
             completed_path,
             output_folder,
-            only_files: handle.only_files(),
+            only_files,
             torrent_bytes: entry.torrent_bytes.clone(),
             piece_count,
             pieces_have,
@@ -1245,7 +1271,7 @@ impl TorrentManager {
                             index: idx,
                             path: info.relative_filename.clone(),
                             length: info.len,
-                            downloaded_bytes: have.min(info.len),
+                            downloaded_bytes: if included { have.min(info.len) } else { 0 },
                             priority: if included {
                                 TorrentFilePriority::Download
                             } else {
@@ -1698,8 +1724,10 @@ async fn build_session_on_port(
         None
     };
 
+    use librqbit::storage::{StorageFactoryExt, filesystem::PartFileStorageFactory};
     let opts = SessionOptions {
         dht,
+        default_storage_factory: Some(PartFileStorageFactory::new(data_dir.join("parts")).boxed()),
         bind_device_name: bind_device_name.clone(),
         fastresume: settings.fastresume,
         restore_paused: true,
