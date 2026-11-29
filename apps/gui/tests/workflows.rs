@@ -30,11 +30,18 @@ fn receiver<T>() -> Receiver<T> {
 }
 
 fn app(temp: &tempfile::TempDir) -> anyhow::Result<App> {
-    let (app, _) = App::boot(
+    app_with_preferences(
+        temp,
         Preferences {
             locale: Locale::English,
             ..Preferences::default()
         },
+    )
+}
+
+fn app_with_preferences(temp: &tempfile::TempDir, preferences: Preferences) -> anyhow::Result<App> {
+    let (app, _) = App::boot(
+        preferences,
         temp.path().join("gui.json"),
         temp.path().join("queue.db"),
         temp.path().join("downloads"),
@@ -548,6 +555,56 @@ async fn selects_linkgrabber_targets_and_persists_imported_packages() -> anyhow:
             .iter()
             .any(|package| package.name == "Archive")
     );
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn deselected_http_candidate_is_not_enqueued_or_transferred() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = app(&temp)?;
+    app.preferences.check_updates = false;
+    let server = TestServer::start().await?;
+    let kept = server.file(FileSpec::random(13, 64 * 1024).filename("keep.zip"));
+    let skipped = server.file(FileSpec::random(19, 64 * 1024).filename("skip.zip"));
+    let (kept_url, skipped_url) = (kept.url().to_owned(), skipped.url().to_owned());
+    let page = server.route("/selection", move |_| ruscello_testkit::Reply::html(format!(
+        r#"<title>Selection</title><a download href="{kept_url}">Keep</a><a download href="{skipped_url}">Skip</a>"#
+    )));
+    let dest = temp.path().join("downloads");
+    let engine = EngineHandle::start(EngineOptions::new(
+        temp.path().join("queue.db"),
+        dest.clone(),
+    ))
+    .await?;
+    apply(&mut app, Message::Started(Some(engine.clone()))).await;
+    apply(&mut app, Message::Incoming(vec![page])).await;
+    let skipped_url = ruscello_engine::Url::parse(skipped.url())?;
+    assert!(
+        app.add
+            .as_ref()
+            .is_some_and(|dialog| dialog.selected_links.contains(&skipped_url))
+    );
+    apply(&mut app, Message::SelectLink(skipped_url, false)).await;
+    let keep = ruscello_engine::Url::parse(kept.url())?;
+    apply(&mut app, Message::SelectLink(keep, true)).await;
+    assert!(app.add.as_ref().is_some_and(|dialog| dialog.can_submit()));
+    let probes = skipped.requests().len();
+    apply(&mut app, Message::SubmitAdd).await;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let snapshot = engine.snapshot().await?;
+            assert_eq!(snapshot.downloads.len(), 1);
+            if snapshot.downloads[0].status() == Status::Completed {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+    })
+    .await??;
+    assert!(dest.join("keep.zip").is_file());
+    assert!(!dest.join("skip.zip").exists());
+    assert_eq!(skipped.requests().len(), probes);
     engine.shutdown().await?;
     Ok(())
 }
@@ -2180,6 +2237,140 @@ fn speed_settings_slider_and_kib_input_keep_engine_units() -> anyhow::Result<()>
         )),
     ]);
     assert!(ui.into_messages().any(|message| is_bandwidth(message, "")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn package_open_state_survives_restarting_the_app() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut app = app(&temp)?;
+    let populate = |app: &mut App| {
+        for index in 1..=3 {
+            let id = DownloadId(index);
+            let package = PackageId(index);
+            let mut download = Download::new(
+                id,
+                Source::Http {
+                    url: format!("https://example.test/{index}.bin"),
+                },
+                temp.path().to_owned(),
+            );
+            download.package = Some(package);
+            app.queue
+                .packages
+                .insert(package, format!("Package {index}"));
+            app.queue.order.push(id);
+            app.queue.downloads.insert(id, download);
+        }
+        app.queue.rebuild();
+    };
+    populate(&mut app);
+    apply(&mut app, Message::Package(PackageId(1))).await;
+    apply(&mut app, Message::Package(PackageId(2))).await;
+    apply(&mut app, Message::Package(PackageId(1))).await;
+    drop(app);
+
+    let preferences = Preferences::load(&temp.path().join("gui.json"))?;
+    let mut restored = app_with_preferences(&temp, preferences)?;
+    populate(&mut restored);
+    use crate::queue::ListRow::Download as Row;
+    assert!(restored.queue.rows.contains(&Row(DownloadId(1))));
+    assert!(!restored.queue.rows.contains(&Row(DownloadId(2))));
+    assert!(restored.queue.rows.contains(&Row(DownloadId(3))));
+    Ok(())
+}
+
+#[test]
+fn opening_and_dismissing_the_row_menu_keeps_the_rendered_queue_scroll() -> anyhow::Result<()> {
+    use iced_test::core::{
+        Rectangle, Vector,
+        renderer::Headless,
+        widget::{
+            Id, Operation,
+            operation::scrollable::{AbsoluteOffset, Scrollable, scroll_to},
+        },
+    };
+    use iced_test::runtime::{UserInterface, user_interface::Cache};
+
+    struct QueueOffset(Option<Vector>);
+    impl Operation for QueueOffset {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            _bounds: Rectangle,
+            _content: Rectangle,
+            translation: Vector,
+            _state: &mut dyn Scrollable,
+        ) {
+            if id == Some(&crate::view::queue_id()) {
+                self.0 = Some(translation);
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let mut app = app(&temp)?;
+    app.booting = false;
+    let viewport = Size::new(1000.0, 550.0);
+    let _ = app.update(Message::Resize(viewport));
+    for index in 1..=70 {
+        let id = DownloadId(index);
+        let download = Download::new(
+            id,
+            Source::Torrent(TorrentSource::File(
+                temp.path().join(format!("{index}.torrent")),
+            )),
+            temp.path().to_owned(),
+        );
+        app.queue.order.push(id);
+        app.queue.downloads.insert(id, download);
+    }
+    app.queue.rebuild();
+    let _ = app.update(Message::Scrolled {
+        offset: 2_100.0,
+        height: 350.0,
+    });
+    let mut renderer = iced_test::futures::futures::executor::block_on(iced::Renderer::new(
+        iced::Font::DEFAULT,
+        iced::Pixels(14.0),
+        Some("tiny-skia"),
+    ))
+    .ok_or_else(|| anyhow::anyhow!("software renderer unavailable"))?;
+    let window = window::Id::unique();
+    let mut ui = UserInterface::build(app.view(window), viewport, Cache::default(), &mut renderer);
+    ui.operate(
+        &renderer,
+        &mut scroll_to(
+            crate::view::queue_id(),
+            AbsoluteOffset {
+                x: None,
+                y: Some(2_100.0),
+            },
+        ),
+    );
+    let mut cache = ui.into_cache();
+    for action in [
+        None,
+        Some(Message::Menu(DownloadId(70))),
+        Some(Message::CloseMenu),
+    ] {
+        if let Some(message) = action {
+            let _ = app.update(message);
+        }
+        let mut ui = UserInterface::build(app.view(window), viewport, cache, &mut renderer);
+        let mut offset = QueueOffset(None);
+        ui.operate(&renderer, &mut offset);
+        assert!(
+            offset.0.is_some_and(|offset| offset.y > 1_800.0),
+            "{:?}",
+            offset.0
+        );
+        cache = ui.into_cache();
+    }
     Ok(())
 }
 

@@ -47,7 +47,7 @@ rather than cluttering toolbars.
 - **Virtualized list** (handles thousands of rows smoothly). Download and upload have separate columns.
   Drag the header dividers to resize, right-click a divider to restore its width, and right-click a header label
   to configure visibility. The header and rows scroll horizontally together.
-  Packages expand in place. Rows show a file-type icon and a slim progress bar colored by state
+  Packages expand in place and remember their state between sessions. Rows show a file-type icon and a slim progress bar colored by state
   (accent = active, gray = paused, green = completed, amber = waiting for user, red = failed).
 - **Row hover actions**: reveals 2–3 subtle icons (pause/resume, open folder, `⋯`); all other operations live
   in a vertical context menu opened at the pointer by right-click or `⋯`.

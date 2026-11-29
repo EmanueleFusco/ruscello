@@ -124,6 +124,13 @@ struct Telemetry {
 }
 
 impl Queue {
+    pub(crate) fn with_collapsed_packages(collapsed: BTreeSet<PackageId>) -> Self {
+        Self {
+            collapsed,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn replace(&mut self, snapshot: EngineSnapshot) {
         self.order = snapshot
             .downloads

@@ -225,6 +225,7 @@ pub(crate) struct Preferences {
     pub(crate) monitor_clipboard: bool,
     pub(crate) sidebar_width: Option<f32>,
     pub(crate) details_height: Option<f32>,
+    pub(crate) collapsed_packages: std::collections::BTreeSet<ruscello_core::PackageId>,
 }
 
 impl Default for Preferences {
@@ -255,6 +256,7 @@ impl Default for Preferences {
             sidecars: ruscello_engine::SidecarSettings::default(),
             sidebar_width: None,
             details_height: None,
+            collapsed_packages: Default::default(),
         }
     }
 }
