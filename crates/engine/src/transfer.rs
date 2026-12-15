@@ -20,9 +20,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    BandwidthContext, DiskPolicy, EngineError, Limits, MediaEngine, MediaError, MediaPhase,
-    MediaTransferJob, RECOVERY_FOLDER, SidecarSettings, disk::Preparation, file_types,
-    media_bridge,
+    BandwidthContext, DiskPolicy, EngineError, Limits, ManifestKind, MediaEngine, MediaError,
+    MediaKind, MediaPhase, MediaRequest, MediaTransferJob, RECOVERY_FOLDER, SidecarSettings,
+    disk::Preparation, file_types, media_bridge,
 };
 
 #[derive(Debug)]
@@ -210,12 +210,18 @@ pub(super) fn working_directory(root: &Path, id: DownloadId) -> PathBuf {
     root.join(RECOVERY_FOLDER).join(id.0.to_string())
 }
 
+/// Runs a queued HTTP, FTP or manifest-hinted transfer.
+///
+/// When plugin resolution carries an HLS manifest hint, the transfer reroutes
+/// into the media pipeline (ADR-0016) and reports its execution phases through
+/// `phase`; plain transfers simply drop the sender.
 pub(super) async fn run(
     context: Context,
     entry: QueueEntry,
     url: Url,
     cancellation: CancellationToken,
     progress: watch::Sender<DownloadProgress>,
+    phase: watch::Sender<MediaPhase>,
 ) -> Result<Published, TransferError> {
     let (ready, existing) = tokio::task::spawn_blocking({
         let ready = ready_directory(&entry);
@@ -270,9 +276,9 @@ pub(super) async fn run(
                     max_retries: context.limits.retries,
                     ..RetryPolicy::default()
                 },
-                bandwidth: context.bandwidth,
+                bandwidth: context.bandwidth.clone(),
                 download_bandwidth: entry.download.bandwidth,
-                progress: Some(progress),
+                progress: Some(progress.clone()),
                 filename_hint: entry.http.output_filename.clone(),
                 mirrors: entry
                     .http
@@ -284,7 +290,7 @@ pub(super) async fn run(
                     id: entry.download.id.0,
                     destination: entry.download.destination.clone(),
                 }),
-                completion_directory: Some(ready),
+                completion_directory: Some(ready.clone()),
                 preparation: Some(Arc::new(Preparation {
                     policy: context.disk.clone(),
                     directory: entry.working_directory.clone(),
@@ -296,7 +302,9 @@ pub(super) async fn run(
                 ftp_root_certificates: context.ftp_root_certificates.clone(),
                 ..DownloadOptions::default()
             };
-            if !matches!(entry.download.source, Source::Ftp { .. }) {
+            let manifest = if matches!(entry.download.source, Source::Ftp { .. }) {
+                None
+            } else {
                 crate::resolution::prepare_http_download(
                     &context.resolver,
                     &url,
@@ -304,16 +312,89 @@ pub(super) async fn run(
                     matches!(entry.download.source, Source::Hoster { .. }),
                     None,
                 )
-                .await?;
+                .await?
+            };
+            match manifest {
+                Some(ManifestKind::Hls) => {
+                    // INVARIANT: `prepare_http_download` only yields a manifest hint
+                    // after `ResolvedDownload::apply` stored the resolved transfer
+                    // link in `options.resolved` (see resolution.rs), so the link is
+                    // always present on this path.
+                    let Some(link) = options.resolved.clone() else {
+                        return Err(HttpError::ResolutionFailed.into());
+                    };
+                    let request = MediaRequest {
+                        // The resolved manifest URL carries no `.m3u8` extension, so
+                        // the kind must be forced instead of inferred (ADR-0016).
+                        kind: MediaKind::Hls,
+                        headers: link
+                            .headers
+                            .iter()
+                            .filter_map(|(name, value)| {
+                                value
+                                    .to_str()
+                                    .ok()
+                                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                            })
+                            .collect(),
+                        ..MediaRequest::default()
+                    };
+                    let session_headers = context.resolver.session_headers(&link.url);
+                    let default_connections = context.limits.connections_per_download;
+                    let concurrency = entry
+                        .download
+                        .max_connections
+                        .unwrap_or(default_connections)
+                        .min(default_connections)
+                        .min(context.limits.connections_per_host)
+                        .get();
+                    let bandwidth = BandwidthContext {
+                        category: context.bandwidth.clone(),
+                        global: context.http.global_bandwidth(),
+                        individual: entry
+                            .download
+                            .bandwidth
+                            .map(|rate| BandwidthLimit::new(Some(rate))),
+                    };
+                    let phase_tx = phase.clone();
+                    let on_phase = move |next_phase| {
+                        let _ = phase_tx.send(next_phase);
+                    };
+                    let working = entry.working_directory.clone();
+                    let job = MediaTransferJob {
+                        url: &link.url,
+                        request: &request,
+                        session_headers: &session_headers,
+                        working_dir: &working,
+                        ready_dir: &ready,
+                        filename_hint: options.filename_hint.as_deref(),
+                        concurrency,
+                        bandwidth: &bandwidth,
+                        settings: &context.sidecars,
+                        cancellation: &transfer_cancellation,
+                        progress: Some(&progress),
+                        on_phase: &on_phase,
+                    };
+                    monitored_media_download(
+                        &context.media,
+                        job,
+                        &working,
+                        &context.disk,
+                        &transfer_cancellation,
+                    )
+                    .await?
+                }
+                None => {
+                    monitored_download(
+                        &context.http,
+                        &url,
+                        options,
+                        &context.disk,
+                        transfer_cancellation,
+                    )
+                    .await?
+                }
             }
-            monitored_download(
-                &context.http,
-                &url,
-                options,
-                &context.disk,
-                transfer_cancellation,
-            )
-            .await?
         }
     };
     if cancellation.is_cancelled() {

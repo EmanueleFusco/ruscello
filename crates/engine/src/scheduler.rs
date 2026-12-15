@@ -1342,6 +1342,9 @@ impl Scheduler {
                     let id = entry.download.id;
                     let cancellation = CancellationToken::new();
                     let (sender, progress) = watch::channel(DownloadProgress::default());
+                    // Dropped untouched unless the transfer reroutes into the media
+                    // pipeline via a manifest hint (ADR-0016).
+                    let (phase_sender, phase_receiver) = watch::channel(MediaPhase::Downloading);
                     let session_version = self.resolver.session_version(&url);
                     let ftp_credentials = self.ftp_credentials.get(&id).cloned();
                     let task = self.workers.spawn(Box::pin(transfer::run(
@@ -1360,6 +1363,7 @@ impl Scheduler {
                         url,
                         cancellation.clone(),
                         sender,
+                        phase_sender,
                     )));
                     self.active.insert(
                         id,
@@ -1369,7 +1373,7 @@ impl Scheduler {
                             session_version,
                             cancellation,
                             progress,
-                            media_phase: None,
+                            media_phase: Some(phase_receiver),
                             stop: None,
                         },
                     );
