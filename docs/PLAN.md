@@ -293,8 +293,9 @@ Inspired by JDownloader (host/decrypter plugins, LinkGrabber).
     Dropbox/OneDrive links, GitHub Releases, SourceForge, archive.org;
   - **StreamingCommunity** (path-based watch-page match with no hard-coded domains; resolves the watch →
     iframe → embed → master HLS chain using the site-provided `scws_url`; Referer-aware embed fetch;
-    tokenized master playlist re-resolved engine-side on 403/410; automatic reroute to the media (HLS)
-    pipeline via the `Resolution.manifest` hint, ADR-0016; series-aware `SxxEyy` filenames);
+    whole-chain retry from the watch page on 403/410 to renew short-lived embed tokens; automatic reroute
+    to the media (HLS) pipeline via the `Resolution.manifest` hint, ADR-0016; series-aware `SxxEyy`
+    filenames);
   - generic "index page" crawler (extracts all supported hoster links from a page and groups them into a **Package**).
 - [x] **M5.5 LinkGrabber with explainable scoring** (requirement R7). Page analysis (HTML via `scraper`, inline
       scripts via regex, JSON-LD/OpenGraph, `<video>/<source>`, player iframes, known hoster URLs,

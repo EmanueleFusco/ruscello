@@ -27,11 +27,18 @@ transfers drop the sender and behave exactly as before. The CLI mirrors the same
 
 The StreamingCommunity builtin (path-based `[/locale/]watch/<id>` match on any host) walks the
 watch → iframe → embed → master chain, honours the page-provided `scws_url`, sends the `Referer` each
-step requires, appends the `masterPlaylist` token parameters to the master URL (the bare fallback URL
-is never used without them), and returns a `Resolution` with `manifest: Some(ManifestKind::Hls)`, the
-embed page as `Referer`, the master expiry, and a title-based filename (series: `SxxEyy`).
-Mid-download 403/410 relies on the existing `Refresh` → `recover_link` machinery, which re-runs the
-whole chain with fresh tokens and never retries the same URL.
+step requires, appends the `masterPlaylist` token parameters (including the live pages' nested
+`params` strings, skipping empty `asn`) to the master URL, prefers the `active` stream in the fallback
+list (never using a stream URL bare), and returns a `Resolution` with `manifest: Some(ManifestKind::Hls)`,
+the embed page as `Referer`, the token expiry, and a title-based filename (series: `SxxEyy` plus the
+episode name, falling back to title plus episode name when numbering is missing). A 403/410 during the
+chain (for example an expired short-lived embed token) retries the whole chain once from the watch page;
+if the refusal persists the status error propagates.
+
+The HTTP path keeps its existing 403/410 `Refresh` → `recover_link` machinery. The media pipeline does
+not consume `DownloadOptions.expired_link_resolver`, so a token refusal after the reroute is not renewed
+in place; restarting or re-adding the download re-resolves the chain with fresh tokens (master tokens
+live about two months).
 
 ## Alternatives
 
@@ -60,11 +67,12 @@ end-to-end control test covers this).
 
 Documented limitations: there is no quality selector this iteration (the master playlist is consumed
 with the media pipeline's default selection); series masters with separate audio tracks need ffmpeg for
-muxing and degrade to silent video-only `.ts` without it; the media pipeline does not consume the
-`expired_link_resolver`, so a master token expiring mid-download fails the download (re-adding or
-restarting re-resolves the chain fresh; master tokens live about two months); and because a plugin
-cannot declare "not mine", the SC plugin falls back to the generic HTML resolver when a watch-shaped
-URL carries no `data-page` payload.
+muxing and degrade to silent video-only `.ts` without it (the absence of ffmpeg is not surfaced as a
+per-download warning this iteration); a token refusal after the media reroute is not renewed in place
+because the media pipeline does not consume `expired_link_resolver` (re-adding or restarting
+re-resolves the chain fresh; master tokens live about two months, and the one-shot chain retry covers
+the short-lived embed token); and because a plugin cannot declare "not mine", the SC plugin falls back
+to the generic HTML resolver when a watch-shaped URL carries no `data-page` payload.
 
 The embed `Referer` is a standard HTTP header required by the site — no CAPTCHA solving, JA3
 spoofing, or stealth browsing (AGENTS.md rule 2); Cloudflare challenges surface through the existing
