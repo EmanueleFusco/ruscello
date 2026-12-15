@@ -5,6 +5,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), follow
 
 ## [Unreleased]
 
+### Added
+
+- StreamingCommunity support: built-in plugin resolving watch pages to tokenized HLS master playlists (no hard-coded domains), automatically rerouted to the media pipeline for AES-128 HLS downloads (ADR-0016); series-aware SxxEyy filenames.
+
 ## [1.1.1] - 2026-11-28
 
 ### Changed
