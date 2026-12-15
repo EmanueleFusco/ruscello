@@ -11,6 +11,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), follow
 
 - StreamingCommunity support: built-in plugin resolving watch pages to tokenized HLS master playlists (no hard-coded domains, whole-chain retry on 403/410 to renew short-lived embed tokens), automatically rerouted to the media pipeline for AES-128 HLS downloads (ADR-0016); series-aware SxxEyy filenames; offline resolver, engine, and CLI coverage.
 
+### Security
+
+- Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659, and refresh yanked lockfile entries (`serde`, `pin-project-lite`, `owned_ttf_parser`).
+
 ## [1.1.1] - 2026-11-28
 
 ### Changed
