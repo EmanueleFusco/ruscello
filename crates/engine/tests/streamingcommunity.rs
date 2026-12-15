@@ -162,7 +162,8 @@ async fn streaming_community_chain_downloads_decrypted_hls_stream() -> TestResul
             match referer {
                 Some(_) => Reply::html(
                     "<html><body><script>\n\
-                     window.masterPlaylist = { url: '/playlist/900', token: 'tok-e2e', expires: 1900000000, asn: 'AS424242', params: { cf: '1' } };\n\
+                     window.streams = [ { name: 'Server1', active: false, url: '/playlist/900?cf=1' }, { name: 'Server2', active: true, url: '/playlist/900?cf=0' } ];\n\
+                     window.masterPlaylist = { params: { 'token': 'tok-e2e', 'expires': '1900000000', 'asn': 'AS424242', 'cf': '1' }, url: '/playlist/900' };\n\
                      </script></body></html>",
                 ),
                 None => Reply::status(StatusCode::FORBIDDEN),
