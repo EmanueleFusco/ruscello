@@ -14,9 +14,9 @@ use std::{
 use ruscello_engine::{
     BandwidthContext, BrowserLocale, BrowserOptions, ChecksumAlgorithm, ContainerFile,
     DownloadOptions, DownloadProgress, EngineHandle, ExpectedChecksum, FtpCredentials,
-    HttpDownloader, HttpError, MediaEngine, MediaError, MediaKind, MediaRequest, MediaTransferJob,
-    PageAnalysis, ResolveError, Resolver, SidecarEndpoints, SidecarSettings, Url, is_dash_url,
-    is_hls_url, is_manifest_url, prepare_http_download, sanitize_ftp_url,
+    HttpDownloader, HttpError, ManifestKind, MediaEngine, MediaError, MediaKind, MediaRequest,
+    MediaTransferJob, PageAnalysis, ResolveError, Resolver, SidecarEndpoints, SidecarSettings, Url,
+    is_dash_url, is_hls_url, is_manifest_url, prepare_http_download, sanitize_ftp_url,
 };
 use ruscello_platform::{language::Language, logging, paths::AppPaths};
 use tokio::sync::watch;
@@ -126,7 +126,7 @@ async fn run(mut arguments: Arguments, language: Language) -> anyhow::Result<Pat
             || is_manifest_url(&arguments.url));
     let transfer = async {
         if is_media {
-            run_media_download(&downloader, &resolver, &arguments).await
+            run_media_download(&downloader, &resolver, &arguments, None).await
         } else {
             let target_url = if is_ftp {
                 let mut credentials = (!arguments.url.username().is_empty()
@@ -154,7 +154,7 @@ async fn run(mut arguments: Arguments, language: Language) -> anyhow::Result<Pat
                 }
                 sanitize_ftp_url(&arguments.url)
             } else {
-                prepare_http_download(
+                let manifest = prepare_http_download(
                     &resolver,
                     &arguments.url,
                     &mut arguments.options,
@@ -162,6 +162,17 @@ async fn run(mut arguments: Arguments, language: Language) -> anyhow::Result<Pat
                     arguments.browser.then_some(browser_locale(language)),
                 )
                 .await?;
+                match manifest {
+                    // The resolution carries an HLS manifest hint: reroute
+                    // into the media pipeline (ADR-0016). The resolved link
+                    // lives in `options.resolved` and the kind is forced
+                    // there.
+                    Some(ManifestKind::Hls) => {
+                        return run_media_download(&downloader, &resolver, &arguments, manifest)
+                            .await;
+                    }
+                    None => {}
+                }
                 arguments.url.clone()
             };
             Ok(downloader.download(&target_url, arguments.options).await?)
@@ -190,28 +201,48 @@ async fn run_media_download(
     downloader: &HttpDownloader,
     resolver: &Resolver,
     arguments: &Arguments,
+    manifest: Option<ManifestKind>,
 ) -> anyhow::Result<PathBuf> {
     let settings = sidecar_settings(arguments.ytdlp.clone(), arguments.ffmpeg.clone());
     let data_root =
         discovered_data_dir().unwrap_or_else(|| arguments.options.directory.join(".ruscello-data"));
     let media = MediaEngine::new(downloader.clone(), data_root, SidecarEndpoints::default())?;
     let cancellation = &arguments.options.cancellation;
-    let headers = resolver.session_headers(&arguments.url);
-    let kind = if is_hls_url(&arguments.url) {
-        MediaKind::Hls
-    } else if is_dash_url(&arguments.url) {
-        MediaKind::Dash
-    } else {
-        MediaKind::YtDlp
+    // A manifest-hinted resolution carries the media URL and its request
+    // headers in `options.resolved` (stored by `prepare_http_download`);
+    // direct media URLs have no resolution.
+    let resolved = arguments.options.resolved.as_ref();
+    let url = resolved.map_or(&arguments.url, |link| &link.url);
+    let headers = resolver.session_headers(url);
+    let kind = match manifest {
+        // The resolved manifest URL carries no `.m3u8` extension, so the
+        // kind must be forced instead of inferred (ADR-0016).
+        Some(ManifestKind::Hls) => MediaKind::Hls,
+        None if is_hls_url(&arguments.url) => MediaKind::Hls,
+        None if is_dash_url(&arguments.url) => MediaKind::Dash,
+        None => MediaKind::YtDlp,
     };
     let work_root = arguments
         .options
         .directory
-        .join(format!(".ruscello-media-{:016x}", url_hash(&arguments.url)));
+        .join(format!(".ruscello-media-{:016x}", url_hash(url)));
     let ready_dir = work_root.join("ready");
     let request = MediaRequest {
         kind,
         format_selector: arguments.format.clone(),
+        headers: match resolved {
+            Some(link) => link
+                .headers
+                .iter()
+                .filter_map(|(name, value)| {
+                    value
+                        .to_str()
+                        .ok()
+                        .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                })
+                .collect(),
+            None => Vec::new(),
+        },
         ..MediaRequest::default()
     };
     let bandwidth = BandwidthContext {
@@ -220,7 +251,7 @@ async fn run_media_download(
     };
     let staged = media
         .download(MediaTransferJob {
-            url: &arguments.url,
+            url,
             request: &request,
             session_headers: &headers,
             working_dir: &work_root,
