@@ -6,13 +6,13 @@ use std::{
 use regex::Regex;
 use reqwest::{
     StatusCode, Url,
-    header::{self, HeaderValue},
+    header::{self, HeaderMap, HeaderValue},
 };
 use scraper::Html;
 
 use crate::{
-    Context, CrawlerPlugin, HostPlugin, HosterLimits, PageAnalysis, Resolution, ResolveError,
-    ResolveFuture, grabber, http,
+    Context, CrawlerPlugin, HostPlugin, HosterLimits, ManifestKind, PageAnalysis, Resolution,
+    ResolveError, ResolveFuture, grabber, http,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,10 +28,11 @@ pub enum Builtin {
     GitHubReleases,
     SourceForge,
     InternetArchive,
+    StreamingCommunity,
 }
 
 impl Builtin {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::FuckingFast,
         Self::XFileSharing,
         Self::Pixeldrain,
@@ -43,6 +44,7 @@ impl Builtin {
         Self::GitHubReleases,
         Self::SourceForge,
         Self::InternetArchive,
+        Self::StreamingCommunity,
     ];
 
     pub(crate) fn collection(self, url: &Url) -> bool {
@@ -93,6 +95,7 @@ impl Builtin {
                 ))
                 .map_err(|_| ResolveError::InvalidLink)?
             }
+            Self::StreamingCommunity => return streaming_community(ctx, url).await,
         };
         let mut resolution = ctx.direct(result, url, self.limits());
         if self == Self::FuckingFast && !url.path().starts_with("/dl/") {
@@ -124,6 +127,7 @@ impl HostPlugin for Builtin {
             Self::GitHubReleases => "GitHub Releases",
             Self::SourceForge => "SourceForge",
             Self::InternetArchive => "Internet Archive",
+            Self::StreamingCommunity => "StreamingCommunity",
         }
     }
 
@@ -164,6 +168,7 @@ impl HostPlugin for Builtin {
                 host == "archive.org"
                     && (path.starts_with("/details/") || path.starts_with("/download/"))
             }
+            Self::StreamingCommunity => is_streaming_community_watch(url),
         }
     }
 
@@ -623,6 +628,485 @@ pub(crate) async fn inspect_gofile(
     Ok(PageAnalysis::Page { title, candidates })
 }
 
+/// StreamingCommunity mirrors change domain often, so the plugin identifies the
+/// site by its watch-page path shape — `[/locale/]watch/<digits>[/]` on any
+/// host — instead of hard-coded domains (ADR-0016).
+fn is_streaming_community_watch(url: &Url) -> bool {
+    let mut segments = url.path_segments().into_iter().flatten();
+    // Optional two-letter locale prefix (`/it/watch/...`); `watch` itself is
+    // five letters, so it can never be mistaken for a locale. Only skip the
+    // first segment when it actually is a locale.
+    let first = segments.next();
+    let watch = if first.is_some_and(|segment| {
+        segment.len() == 2 && segment.bytes().all(|byte| byte.is_ascii_alphabetic())
+    }) {
+        segments.next()
+    } else {
+        first
+    };
+    if watch != Some("watch") {
+        return false;
+    }
+    let identifier = segments
+        .next()
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
+    identifier && matches!(segments.next(), None | Some("")) && segments.next().is_none()
+}
+
+/// Extracts the `props` object from the first `data-page` JSON attribute of a
+/// watch page (scraper already decodes the HTML entities inside attributes).
+/// Returns `None` when the page carries no usable StreamingCommunity payload.
+fn watch_props(body: &str) -> Option<serde_json::Value> {
+    let document = Html::parse_document(body);
+    let selector = scraper::Selector::parse("[data-page]").ok()?;
+    document.select(&selector).find_map(|element| {
+        let value: serde_json::Value = serde_json::from_str(element.attr("data-page")?).ok()?;
+        let props = value.get("props")?.as_object()?;
+        let usable = props
+            .get("embedUrl")
+            .and_then(serde_json::Value::as_str)
+            .is_some();
+        usable.then(|| serde_json::Value::Object(props.clone()))
+    })
+}
+
+/// First `iframe[src]` of an iframe page, resolved against its final URL.
+/// Kept out of the async chain: the scraper document is not `Send`.
+fn first_iframe_src(base: &Url, body: &str) -> Option<Url> {
+    let document = Html::parse_document(body);
+    let selector = scraper::Selector::parse("iframe[src]").ok()?;
+    document
+        .select(&selector)
+        .find_map(|element| http::join(base, element.attr("src")?))
+}
+
+/// Episode metadata of a series watch page (`props.episode`).
+#[derive(Debug, Default)]
+struct StreamingCommunityEpisode {
+    identifier: Option<String>,
+    name: Option<String>,
+    number: Option<u64>,
+    season: Option<u64>,
+}
+
+/// Filename of the resolved download: `{title}` for movies, `{title} SxxEyy`
+/// (plus the episode name when present) for series. Only whitespace is
+/// normalised here; OS-level sanitisation happens downstream.
+fn streaming_community_filename(
+    title: Option<&str>,
+    episode: Option<&StreamingCommunityEpisode>,
+) -> Option<String> {
+    let title = title
+        .map(normalise_whitespace)
+        .filter(|title| !title.is_empty());
+    // Movies (no episode) keep the plain title.
+    let Some(episode) = episode else {
+        return title;
+    };
+    let name = episode
+        .name
+        .as_deref()
+        .map(normalise_whitespace)
+        .filter(|name| !name.is_empty());
+    let (Some(number), Some(season)) = (episode.number, episode.season) else {
+        // Series metadata without season/episode numbers keeps the title and
+        // the episode name instead of dropping the episode information.
+        return match (title, name) {
+            (Some(title), Some(name)) => Some(format!("{title} {name}")),
+            (title, name) => title.or(name),
+        };
+    };
+    let suffix = match name {
+        Some(name) => format!(" S{season:02}E{number:02} {name}"),
+        None => format!(" S{season:02}E{number:02}"),
+    };
+    Some(
+        format!("{}{suffix}", title.unwrap_or_default())
+            .trim()
+            .to_owned(),
+    )
+    .filter(|name| !name.is_empty())
+}
+
+fn normalise_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Resolves a StreamingCommunity watch page to its tokenised HLS master
+/// playlist: watch → `data-page` props → iframe → embed (Referer-required) →
+/// master. A 403/410 from any step retries the whole chain once from the watch
+/// page to renew the short-lived embed token; if the refusal persists the
+/// status error propagates. `VerificationRequired` browser-assists and only a
+/// watch page without StreamingCommunity props falls back to the generic HTML
+/// behaviour (ADR-0016).
+async fn streaming_community(ctx: &Context, source: &Url) -> Result<Resolution, ResolveError> {
+    match streaming_community_once(ctx, source).await {
+        Err(ResolveError::Status(StatusCode::FORBIDDEN | StatusCode::GONE)) => {
+            tracing::debug!(
+                "StreamingCommunity chain token was refused; retrying from the watch page"
+            );
+            streaming_community_once(ctx, source).await
+        }
+        result => result,
+    }
+}
+
+async fn streaming_community_once(ctx: &Context, source: &Url) -> Result<Resolution, ResolveError> {
+    let response = ctx.get(source.clone()).send().await?;
+    let watch = response.url().clone();
+    if !http::is_html(&response) {
+        http::status(&response)?;
+        return Ok(ctx.direct(watch, source, HosterLimits::default()));
+    }
+    let body = http::body(response, http::PAGE_LIMIT).await?;
+    let Some(props) = watch_props(&body) else {
+        // Not a StreamingCommunity page after all: keep the generic behaviour.
+        return generic_html_fallback(ctx, &watch, &body).await;
+    };
+    // The watch page names the site's own streaming host; never hard-code one.
+    let stream_base = props
+        .get("scws_url")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|value| Url::parse(value).ok())
+        .filter(|value| http::validate(value).is_ok());
+    let episode = props.get("episode").and_then(|episode| {
+        episode.is_object().then(|| StreamingCommunityEpisode {
+            identifier: episode.get("id").and_then(query_value),
+            name: episode
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            number: episode.get("number").and_then(serde_json::Value::as_u64),
+            season: episode
+                .get("season")
+                .and_then(|season| season.get("number"))
+                .and_then(serde_json::Value::as_u64),
+        })
+    });
+    let title = props
+        .get("title")
+        .and_then(|title| title.get("name"))
+        .and_then(serde_json::Value::as_str);
+    let embed_url = props
+        .get("embedUrl")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ResolveError::NoDownload)?;
+    let mut embed = http::join(&watch, embed_url).ok_or(ResolveError::NoDownload)?;
+    if let Some(episode) = &episode {
+        // Series iframes select the episode; keep the parameters when present.
+        if let Some(identifier) = episode.identifier.as_deref() {
+            embed = with_query(&embed, "episode_id", identifier);
+        }
+        embed = with_query(&embed, "next_episode", "1");
+    }
+    let response = ctx.get(embed.clone()).send().await?;
+    let iframe = response.url().clone();
+    let body = http::body(response, http::PAGE_LIMIT).await?;
+    let embed = first_iframe_src(&iframe, &body).ok_or(ResolveError::NoDownload)?;
+    // The embed page requires the Referer of the page embedding it (plain HTTP
+    // header, site requirement — not an anti-bot evasion; ADR-0016).
+    let referer = HeaderValue::from_str(iframe.as_str()).map_err(|_| ResolveError::InvalidLink)?;
+    let response = ctx
+        .get(embed.clone())
+        .header(header::REFERER, referer)
+        .send()
+        .await?;
+    let body = http::body(response, http::PAGE_LIMIT).await?;
+    // The embed carries the tokenised master playlist; the streams list is a
+    // mirror whose URLs never work without the token parameters (never bare).
+    let playlist = js_object(&body, "masterPlaylist").unwrap_or_default();
+    let streams = js_array(&body, "streams").unwrap_or_default();
+    let usable = |stream: &&serde_json::Value| {
+        stream
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+    };
+    let mirror = streams
+        .iter()
+        .find(|stream| {
+            stream.get("active").and_then(serde_json::Value::as_bool) == Some(true)
+                && usable(stream)
+        })
+        .or_else(|| streams.iter().find(usable))
+        .cloned();
+    let source = if playlist
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|url| !url.is_empty())
+    {
+        &playlist
+    } else {
+        tracing::debug!(
+            "StreamingCommunity master playlist unavailable; trying the streams mirror"
+        );
+        mirror.as_ref().ok_or(ResolveError::NoDownload)?
+    };
+    let stream = source
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(ResolveError::NoDownload)?;
+    let mut master = http::join(stream_base.as_ref().unwrap_or(&embed), stream)
+        .ok_or(ResolveError::NoDownload)?;
+    // Mirror parameters first; the master playlist's win on clashes.
+    let mut params: Vec<(String, String)> = Vec::new();
+    if let Some(entry) = mirror.as_ref() {
+        playlist_params(entry, &mut params);
+    }
+    playlist_params(&playlist, &mut params);
+    for (key, value) in &params {
+        master = with_query(&master, key, value);
+    }
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::REFERER,
+        HeaderValue::from_str(embed.as_str()).map_err(|_| ResolveError::InvalidLink)?,
+    );
+    Ok(Resolution {
+        url: master,
+        headers,
+        limits: HosterLimits::default(),
+        // Token expiry of the selected source: the master playlist on the
+        // happy path, the mirror entry when falling back to it.
+        expires: playlist_expires(source),
+        filename: streaming_community_filename(title, episode.as_ref()),
+        manifest: Some(ManifestKind::Hls),
+    })
+}
+
+/// Mirrors the resolver's generic HTML behaviour for pages that only look
+/// like StreamingCommunity watch pages (decision 6, ADR-0016).
+async fn generic_html_fallback(
+    ctx: &Context,
+    base: &Url,
+    body: &str,
+) -> Result<Resolution, ResolveError> {
+    match resolve_generic_html(ctx, base, body).await? {
+        Some(url) => Ok(ctx.direct(url, base, HosterLimits::default())),
+        None => Err(ResolveError::NoDownload),
+    }
+}
+
+fn query_value(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// Appends the token parameters carried by a masterPlaylist-shaped object:
+/// its `params` object plus `token`, `expires` and a non-empty `asn`.
+fn playlist_params(source: &serde_json::Value, params: &mut Vec<(String, String)>) {
+    if let Some(values) = source.get("params").and_then(serde_json::Value::as_object) {
+        params.extend(
+            values
+                .iter()
+                .filter_map(|(key, value)| query_value(value).map(|value| (key.clone(), value)))
+                .filter(|(_, value)| !value.is_empty()),
+        );
+    }
+    if let Some(token) = source
+        .get("token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+    {
+        params.push(("token".to_owned(), token.to_owned()));
+    }
+    if let Some(expires) = source.get("expires").and_then(serde_json::Value::as_u64) {
+        params.push(("expires".to_owned(), expires.to_string()));
+    }
+    if let Some(asn) = source
+        .get("asn")
+        .and_then(serde_json::Value::as_str)
+        .filter(|asn| !asn.is_empty())
+    {
+        params.push(("asn".to_owned(), asn.to_owned()));
+    }
+}
+
+/// Token expiry carried either at the top level or, like the live pages,
+/// inside the `params` object as a string or numeric epoch timestamp.
+fn playlist_expires(source: &serde_json::Value) -> Option<SystemTime> {
+    let value = source.get("expires").or_else(|| {
+        source
+            .get("params")
+            .and_then(|params| params.get("expires"))
+    })?;
+    let seconds = match value {
+        serde_json::Value::String(value) => value.parse::<u64>().ok(),
+        value => value.as_u64(),
+    }
+    .filter(|seconds| *seconds > 0)?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Extracts the JavaScript object literal assigned to `window.<name>` (or
+/// `<name>`) from an embed page and parses it as JSON. The embed pages mix
+/// single-quoted strings with unquoted keys, so a direct JSON parse is not
+/// possible (ADR-0016).
+fn js_object(body: &str, name: &str) -> Option<serde_json::Value> {
+    let literal = js_literal(js_assigned(body, name)?)?;
+    let value: serde_json::Value = serde_json::from_str(&js_to_json(literal)?).ok()?;
+    value.is_object().then_some(value)
+}
+
+/// Extracts the JavaScript array literal assigned to `window.<name>` (or
+/// `<name>`) from an embed page and parses it as a JSON array.
+fn js_array(body: &str, name: &str) -> Option<Vec<serde_json::Value>> {
+    let literal = js_literal(js_assigned(body, name)?)?;
+    let value: serde_json::Value = serde_json::from_str(&js_to_json(literal)?).ok()?;
+    serde_json::Value::as_array(&value).map(|values| values.to_vec())
+}
+
+/// Returns the JavaScript source assigned to `window.<name>` or `<name>`: the
+/// text right of the assignment's `=`, trimmed. Occurrences that are part of a
+/// longer identifier or not an assignment are skipped.
+fn js_assigned<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+    let mut from = 0;
+    while let Some(offset) = body[from..].find(name) {
+        let start = from + offset;
+        from = start + name.len();
+        let identifier = |byte: Option<&u8>| {
+            byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$')
+        };
+        if identifier(body.as_bytes()[..start].last())
+            || identifier(body.as_bytes()[from..].first())
+        {
+            continue;
+        }
+        let assignment = body[from..].trim_start();
+        if let Some(value) = assignment
+            .strip_prefix('=')
+            .filter(|value| !value.starts_with(['=', '>']))
+            .map(str::trim_start)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Returns the object/array literal starting at the first `{` or `[` of
+/// `value`, skipping string contents so nested brackets cannot truncate it.
+fn js_literal(value: &str) -> Option<&str> {
+    let bytes = value.as_bytes();
+    let start = bytes.iter().position(|byte| matches!(byte, b'{' | b'['))?;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut index = start;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quote {
+            Some(_) if byte == b'\\' => index += 1,
+            Some(active) if byte == active => quote = None,
+            None if matches!(byte, b'\'' | b'"' | b'`') => quote = Some(byte),
+            None if matches!(byte, b'{' | b'[') => depth += 1,
+            None if byte == b'}' || byte == b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(&value[..=index]);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Converts a JavaScript object/array literal into JSON: quotes bare keys,
+/// rewrites single-quoted strings and drops trailing commas. Returns `None`
+/// when the literal cannot be salvaged.
+fn js_to_json(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\'' || byte == b'"' {
+            let (content, next) = js_quoted(source, index)?;
+            out.push('"');
+            out.push_str(&content);
+            out.push('"');
+            index = next;
+        } else if byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$' {
+            let end = source[index..]
+                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
+                .map_or(source.len(), |offset| index + offset);
+            let word = &source[index..end];
+            let after = source[end..].trim_start();
+            if after.starts_with(':') {
+                out.push('"');
+                out.push_str(word);
+                out.push_str("\":");
+                index = end + source[end..].len() - after.len() + 1;
+            } else {
+                // Bare value: keep JSON primitives, neutralise the rest.
+                out.push_str(match word {
+                    "true" | "false" | "null" => word,
+                    _ => "null",
+                });
+                index = end;
+            }
+        } else if byte == b',' {
+            if !source[index + 1..].trim_start().starts_with(['}', ']']) {
+                out.push(',');
+            }
+            index += 1;
+        } else {
+            let ch = source[index..].chars().next()?;
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    Some(out)
+}
+
+/// Converts the JavaScript string literal starting at `start` into its
+/// JSON-safe inner content; returns the content and the index just past the
+/// closing quote.
+fn js_quoted(source: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    let quote = *bytes.get(start)?;
+    let mut out = String::new();
+    let mut index = start + 1;
+    loop {
+        let byte = *bytes.get(index)?;
+        if byte == b'\\' {
+            let escaped = source.get(index + 1..)?.chars().next()?;
+            match escaped {
+                // Escapes already valid in JSON pass through unchanged.
+                '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
+                    out.push('\\');
+                    out.push(escaped);
+                    index += 2;
+                }
+                'u' => {
+                    out.push_str(source.get(index..index + 6)?);
+                    index += 6;
+                }
+                // JavaScript drops the backslash of any other escape.
+                escaped => {
+                    out.push(escaped);
+                    index += 1 + escaped.len_utf8();
+                }
+            }
+            continue;
+        }
+        if byte == quote {
+            return Some((out, index + 1));
+        }
+        let ch = source[index..].chars().next()?;
+        if (ch as u32) < 0x20 {
+            out.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            out.push(ch);
+        }
+        index += ch.len_utf8();
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct IndexCrawler;
 
@@ -1075,6 +1559,602 @@ mod tests {
                 PageAnalysis::Page { candidates, .. } if candidates.iter().any(|candidate| candidate.filename == file))
             );
         }
+        Ok(())
+    }
+
+    fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Escapes a JSON value for a double-quoted HTML attribute, mirroring the
+    /// watch pages' HTML-escaped `data-page` payload.
+    fn html_attr(json: &serde_json::Value) -> String {
+        let mut escaped = String::new();
+        for ch in json.to_string().chars() {
+            match ch {
+                '&' => escaped.push_str("&amp;"),
+                '"' => escaped.push_str("&quot;"),
+                '<' => escaped.push_str("&lt;"),
+                '>' => escaped.push_str("&gt;"),
+                _ => escaped.push(ch),
+            }
+        }
+        escaped
+    }
+
+    fn query_map(query: &str) -> std::collections::BTreeMap<String, String> {
+        query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    /// Builds a watch page whose escaped `data-page` payload mirrors the
+    /// StreamingCommunity shape verified on the live site. `origin` is the
+    /// `scws_url` the plugin must honour instead of hard-coding a domain.
+    fn watch_page(
+        origin: Option<&str>,
+        embed_url: &str,
+        title: &str,
+        episode: Option<serde_json::Value>,
+    ) -> String {
+        let mut props = serde_json::Map::new();
+        props.insert("embedUrl".to_owned(), serde_json::json!(embed_url));
+        if let Some(origin) = origin {
+            props.insert("scws_url".to_owned(), serde_json::json!(origin));
+        }
+        props.insert("title".to_owned(), serde_json::json!({ "name": title }));
+        if let Some(episode) = episode {
+            props.insert("episode".to_owned(), episode);
+        }
+        // The live pages nest the payload under a top-level `props` key.
+        let payload = serde_json::json!({ "props": props });
+        let escaped = html_attr(&payload);
+        format!("<html><body><div id=\"app\" data-page=\"{escaped}\"></div></body></html>")
+    }
+
+    #[test]
+    fn streaming_community_matches_watch_paths_only() -> TestResult {
+        for url in [
+            "https://streamingcommunity.example/watch/123",
+            "https://streamingcommunity.example/it/watch/123",
+            "https://streamingcommunity.example/en/watch/98765/",
+            "https://other-mirror.example/watch/1/",
+        ] {
+            assert!(
+                Builtin::StreamingCommunity.matches(&Url::parse(url)?),
+                "{url} should match"
+            );
+        }
+        for url in [
+            "https://www.youtube.com/watch?v=abc",
+            "https://example.com/watch",
+            "https://example.com/watch/abc",
+            "https://example.com/watching/123",
+            "https://example.com/embed/123",
+            "https://example.com/movie/it/watch/123",
+            "https://example.com/watch/123/extra",
+            "https://example.com/",
+        ] {
+            assert!(
+                !Builtin::StreamingCommunity.matches(&Url::parse(url)?),
+                "{url} should not match"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_community_filename_formats() {
+        let episode = |name: Option<&str>, number: Option<u64>, season: Option<u64>| {
+            StreamingCommunityEpisode {
+                identifier: None,
+                name: name.map(str::to_owned),
+                number,
+                season,
+            }
+        };
+        // Movies keep the plain title; no title at all yields no filename.
+        assert_eq!(
+            streaming_community_filename(Some("Test Movie"), None).as_deref(),
+            Some("Test Movie")
+        );
+        assert_eq!(streaming_community_filename(None, None), None);
+        assert_eq!(streaming_community_filename(Some("   "), None), None);
+        // Series: space-separated SxxEyy, episode name appended when present.
+        assert_eq!(
+            streaming_community_filename(
+                Some("Series Show"),
+                Some(&episode(Some("Pilot Episode"), Some(3), Some(2)))
+            )
+            .as_deref(),
+            Some("Series Show S02E03 Pilot Episode")
+        );
+        assert_eq!(
+            streaming_community_filename(
+                Some("Series Show"),
+                Some(&episode(None, Some(3), Some(2)))
+            )
+            .as_deref(),
+            Some("Series Show S02E03")
+        );
+        assert_eq!(
+            streaming_community_filename(
+                Some("Series Show"),
+                Some(&episode(Some("   "), Some(3), Some(2)))
+            )
+            .as_deref(),
+            Some("Series Show S02E03")
+        );
+        // Missing season or number keeps the title plus the episode name.
+        assert_eq!(
+            streaming_community_filename(
+                Some("Series Show"),
+                Some(&episode(Some("Pilot"), None, Some(2)))
+            )
+            .as_deref(),
+            Some("Series Show Pilot")
+        );
+        assert_eq!(
+            streaming_community_filename(
+                Some("Series Show"),
+                Some(&episode(Some("Pilot"), Some(3), None))
+            )
+            .as_deref(),
+            Some("Series Show Pilot")
+        );
+        assert_eq!(
+            streaming_community_filename(Some("Series Show"), Some(&episode(None, Some(3), None)))
+                .as_deref(),
+            Some("Series Show")
+        );
+        assert_eq!(
+            streaming_community_filename(None, Some(&episode(Some("Pilot"), None, None)))
+                .as_deref(),
+            Some("Pilot")
+        );
+        // Whitespace is collapsed, never OS-sanitised here.
+        assert_eq!(
+            streaming_community_filename(Some("  Test   Movie\n"), None).as_deref(),
+            Some("Test Movie")
+        );
+        // No title but an episode present: the SxxEyy part stands alone.
+        assert_eq!(
+            streaming_community_filename(None, Some(&episode(Some("Pilot"), Some(3), Some(2))))
+                .as_deref(),
+            Some("S02E03 Pilot")
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_community_resolves_movie_master_playlist() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        // The embed page rejects requests without a Referer, mirroring the
+        // real site; the plugin must send the iframe URL as the Referer.
+        let referer_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let embed = {
+            let seen = Arc::clone(&referer_seen);
+            server.route("/embed/xyz", move |request| {
+                let referer = request
+                    .headers
+                    .get(header::REFERER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                *locked(&seen) = referer.clone();
+                match referer {
+                    Some(_) => Reply::html(
+                        "<html><body><script>\n\
+                         window.streams = [ { name: 'Server1', active: false, url: 'https://ignored.invalid/playlist/900?cf=1' }, { name: 'Server2', active: true, url: 'https://ignored.invalid/playlist/900?cf=0' } ];\n\
+                         window.masterPlaylist = {\n\
+                             params: { 'token': 'tok-1', 'expires': '1900000000', 'asn': '', 'cf': '1' },\n\
+                             url: '/playlist/900',\n\
+                         };\n\
+                         </script></body></html>",
+                    ),
+                    None => Reply::status(StatusCode::FORBIDDEN),
+                }
+            })
+        };
+        let _iframe = server.route("/it/iframe/abc", move |_| {
+            Reply::html(format!(
+                "<html><body><iframe src=\"{embed}\"></iframe></body></html>"
+            ))
+        });
+        let watch = server.route("/it/watch/123", {
+            let origin = origin.clone();
+            move |_| {
+                Reply::html(watch_page(
+                    Some(origin.as_str()),
+                    "/it/iframe/abc",
+                    "Test Movie",
+                    None,
+                ))
+            }
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let result = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await?;
+        // The masterPlaylist URL wins over the streams mirror URL and joins
+        // against the page-provided scws_url — never a hard-coded domain.
+        assert_eq!(result.url.origin().ascii_serialization(), origin);
+        assert_eq!(result.url.path(), "/playlist/900");
+        let query = query_map(result.url.query().unwrap_or_default());
+        // The embedded params (strings, as on the live site) are appended;
+        // an empty asn is skipped.
+        assert_eq!(query.get("token").map(String::as_str), Some("tok-1"));
+        assert_eq!(query.get("expires").map(String::as_str), Some("1900000000"));
+        assert!(!query.contains_key("asn"), "{query:?}");
+        assert_eq!(query.get("cf").map(String::as_str), Some("1"));
+        assert_eq!(result.manifest, Some(ManifestKind::Hls));
+        assert_eq!(
+            result.expires,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_000))
+        );
+        assert_eq!(result.filename.as_deref(), Some("Test Movie"));
+        assert_eq!(result.limits, HosterLimits::default());
+        // The final resolution carries the embed page as Referer ...
+        assert_eq!(
+            result
+                .headers
+                .get(header::REFERER)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("{origin}/embed/xyz").as_str())
+        );
+        // ... and the embed fetch itself carried the iframe page as Referer.
+        assert_eq!(
+            locked(&referer_seen).as_deref(),
+            Some(format!("{origin}/it/iframe/abc").as_str())
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_series_keeps_episode_params_and_names_file() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        let _embed = server.route("/embed/series", |request| {
+            if request.headers.contains_key(header::REFERER) {
+                Reply::html(
+                    "<html><body><script>\n\
+                     window.masterPlaylist = { url: '/playlist/series', token: 's-tok', expires: 1900000001 };\n\
+                     </script></body></html>",
+                )
+            } else {
+                Reply::status(StatusCode::FORBIDDEN)
+            }
+        });
+        let query_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let _iframe = {
+            let seen = Arc::clone(&query_seen);
+            server.route("/it/iframe/series", move |request| {
+                *locked(&seen) = request.uri.query().map(str::to_owned);
+                Reply::html("<html><body><iframe src=\"/embed/series\"></iframe></body></html>")
+            })
+        };
+        let watch = server.route("/it/watch/777", {
+            let origin = origin.clone();
+            move |_| {
+                Reply::html(watch_page(
+                    Some(origin.as_str()),
+                    "/it/iframe/series",
+                    "Series Show",
+                    Some(serde_json::json!({
+                        "id": 61247,
+                        "name": "Pilot Episode",
+                        "number": 3,
+                        "season": { "number": 2 }
+                    })),
+                ))
+            }
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let result = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await?;
+        assert_eq!(
+            result.filename.as_deref(),
+            Some("Series Show S02E03 Pilot Episode")
+        );
+        assert_eq!(result.url.origin().ascii_serialization(), origin);
+        assert_eq!(result.url.path(), "/playlist/series");
+        let query = query_map(result.url.query().unwrap_or_default());
+        assert_eq!(query.get("token").map(String::as_str), Some("s-tok"));
+        assert_eq!(query.get("expires").map(String::as_str), Some("1900000001"));
+        assert_eq!(
+            result.expires,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_001))
+        );
+        assert_eq!(result.manifest, Some(ManifestKind::Hls));
+        // The series iframe URL keeps the episode selection parameters.
+        let iframe_query = query_map(&locked(&query_seen).clone().unwrap_or_default());
+        assert_eq!(
+            iframe_query.get("episode_id").map(String::as_str),
+            Some("61247")
+        );
+        assert_eq!(
+            iframe_query.get("next_episode").map(String::as_str),
+            Some("1")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_without_master_playlist_uses_streams_mirror() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        let _embed = server.route("/embed/fallback", |request| {
+            if request.headers.contains_key(header::REFERER) {
+                Reply::html(
+                    "<html><body><script>\n\
+                     window.streams = [ { name: 'Server1', active: false, url: '/playlist/inactive', token: 'skip-tok' }, { name: 'Server2', active: true, url: '/playlist/fb', token: 'fb-tok', expires: 1700000000, asn: '' } ];\n\
+                     </script></body></html>",
+                )
+            } else {
+                Reply::status(StatusCode::FORBIDDEN)
+            }
+        });
+        let _iframe = server.route("/it/iframe/fallback", |_| {
+            Reply::html("<html><body><iframe src=\"/embed/fallback\"></iframe></body></html>")
+        });
+        let watch = server.route("/it/watch/404", {
+            let origin = origin.clone();
+            move |_| {
+                Reply::html(watch_page(
+                    Some(origin.as_str()),
+                    "/it/iframe/fallback",
+                    "Fallback Movie",
+                    None,
+                ))
+            }
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let result = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await?;
+        assert_eq!(result.url.origin().ascii_serialization(), origin);
+        assert_eq!(result.url.path(), "/playlist/fb");
+        let query = query_map(result.url.query().unwrap_or_default());
+        // The mirror URL never works bare: its token parameters are appended.
+        assert_eq!(query.get("token").map(String::as_str), Some("fb-tok"));
+        assert_eq!(query.get("expires").map(String::as_str), Some("1700000000"));
+        // An empty asn is skipped instead of sent as an empty parameter.
+        assert!(!query.contains_key("asn"), "{query:?}");
+        // The expiry comes from the selected mirror entry.
+        assert_eq!(
+            result.expires,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        assert_eq!(result.manifest, Some(ManifestKind::Hls));
+        assert_eq!(result.filename.as_deref(), Some("Fallback Movie"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_merge_fallback_params_mirror_first_playlist_wins() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        let _embed = server.route("/embed/merge", |request| {
+            if request.headers.contains_key(header::REFERER) {
+                Reply::html(
+                    "<html><body><script>\n\
+                     window.masterPlaylist = { token: 'p-tok', expires: 1900000009, params: { shared: 'playlist', only_playlist: 'p' } };\n\
+                     window.streams = [ { url: '/playlist/fb', token: 'm-tok', expires: 1700000000, asn: 'AS-M', params: { shared: 'mirror', only_mirror: 'm' } } ];\n\
+                     </script></body></html>",
+                )
+            } else {
+                Reply::status(StatusCode::FORBIDDEN)
+            }
+        });
+        let _iframe = server.route("/it/iframe/merge", |_| {
+            Reply::html("<html><body><iframe src=\"/embed/merge\"></iframe></body></html>")
+        });
+        let watch = server.route("/it/watch/321", {
+            let origin = origin.clone();
+            move |_| {
+                Reply::html(watch_page(
+                    Some(origin.as_str()),
+                    "/it/iframe/merge",
+                    "Merge Movie",
+                    None,
+                ))
+            }
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let result = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await?;
+        // The masterPlaylist carries no url: the streams mirror is selected.
+        assert_eq!(result.url.origin().ascii_serialization(), origin);
+        assert_eq!(result.url.path(), "/playlist/fb");
+        let query = query_map(result.url.query().unwrap_or_default());
+        // Mirror parameters merge first, the master playlist's win on clashes.
+        assert_eq!(query.get("shared").map(String::as_str), Some("playlist"));
+        assert_eq!(query.get("only_mirror").map(String::as_str), Some("m"));
+        assert_eq!(query.get("only_playlist").map(String::as_str), Some("p"));
+        assert_eq!(query.get("token").map(String::as_str), Some("p-tok"));
+        assert_eq!(query.get("expires").map(String::as_str), Some("1900000009"));
+        // The mirror-only asn survives the merge.
+        assert_eq!(query.get("asn").map(String::as_str), Some("AS-M"));
+        // The resolution expiry comes from the selected mirror entry, while the
+        // query keeps the winning master playlist expires.
+        assert_eq!(
+            result.expires,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        );
+        assert_eq!(result.manifest, Some(ManifestKind::Hls));
+        assert_eq!(result.filename.as_deref(), Some("Merge Movie"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_without_props_falls_back_to_generic_html() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        // A watch-shaped page without StreamingCommunity props keeps the
+        // generic HTML behaviour: a download link resolves, a plain page does
+        // not.
+        let with_link = server.route("/watch/555", |_| {
+            Reply::html(
+                "<html><body><a download href=\"/files/movie.bin\">download</a></body></html>",
+            )
+        });
+        let empty = server.route("/watch/556", |_| {
+            Reply::html("<html><body><p>nothing</p></body></html>")
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let result = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&with_link)?)
+            .await?;
+        assert_eq!(result.url.as_str(), format!("{origin}/files/movie.bin"));
+        assert_eq!(result.filename, None);
+        assert_eq!(result.manifest, None);
+        let error = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&empty)?)
+            .await;
+        assert!(matches!(error, Err(ResolveError::NoDownload)), "{error:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_watch_challenge_requires_verification() -> TestResult {
+        let server = TestServer::start().await?;
+        let mut headers = HeaderMap::new();
+        headers.insert("cf-mitigated", HeaderValue::from_static("challenge"));
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+        let watch = server.route("/it/watch/888", move |_| {
+            Reply::Response(
+                StatusCode::FORBIDDEN,
+                headers.clone(),
+                "<html><body>challenge</body></html>".to_owned(),
+            )
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let error = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await;
+        assert!(
+            matches!(error, Err(ResolveError::VerificationRequired)),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_embed_forbidden_propagates_status() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        let referer_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let embed = {
+            let seen = Arc::clone(&referer_seen);
+            server.route("/embed/gone", move |request| {
+                *locked(&seen) = request
+                    .headers
+                    .get(header::REFERER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                Reply::status(StatusCode::FORBIDDEN)
+            })
+        };
+        let _iframe = server.route("/it/iframe/gone", move |_| {
+            Reply::html(format!(
+                "<html><body><iframe src=\"{embed}\"></iframe></body></html>"
+            ))
+        });
+        let watch = server.route("/it/watch/999", {
+            let origin = origin.clone();
+            move |_| {
+                Reply::html(watch_page(
+                    Some(origin.as_str()),
+                    "/it/iframe/gone",
+                    "Gone Movie",
+                    None,
+                ))
+            }
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let error = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await;
+        // The embed fetch carried the Referer, yet the host still refused: the
+        // error propagates after the fresh-chain retry also failed.
+        assert_eq!(
+            locked(&referer_seen).as_deref(),
+            Some(format!("{origin}/it/iframe/gone").as_str())
+        );
+        assert!(
+            matches!(error, Err(ResolveError::Status(StatusCode::FORBIDDEN))),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_retries_whole_chain_after_expired_embed_token() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        let watch_hits = Arc::new(Mutex::new(0_u32));
+        let embed_hits = Arc::new(Mutex::new(0_u32));
+        let _embed = {
+            let hits = Arc::clone(&embed_hits);
+            server.route("/embed/retry", move |request| {
+                *locked(&hits) += 1;
+                let fresh = request.uri.query().is_some_and(|query| query.contains("v=2"));
+                if fresh && request.headers.contains_key(header::REFERER) {
+                    Reply::html(
+                        "<html><body><script>\n\
+                         window.masterPlaylist = { params: { 'token': 'fresh-tok', 'expires': '1900000000' }, url: '/playlist/fresh' };\n\
+                         </script></body></html>",
+                    )
+                } else {
+                    Reply::status(StatusCode::GONE)
+                }
+            })
+        };
+        let _iframe = server.route("/it/iframe/retry", move |request| {
+            let query = request.uri.query().unwrap_or_default();
+            Reply::html(format!(
+                "<html><body><iframe src=\"/embed/retry?{query}\"></iframe></body></html>"
+            ))
+        });
+        let watch = server.route("/it/watch/410", {
+            let origin = origin.clone();
+            let hits = Arc::clone(&watch_hits);
+            move |_| {
+                let mut count = locked(&hits);
+                *count += 1;
+                Reply::html(watch_page(
+                    Some(origin.as_str()),
+                    &format!("/it/iframe/retry?v={count}"),
+                    "Retry Movie",
+                    None,
+                ))
+            }
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let result = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await?;
+        // The expired embed token (410) re-ran the chain from the watch page,
+        // so the second iframe/embed pair carried fresh tokens.
+        assert_eq!(*locked(&watch_hits), 2);
+        assert_eq!(*locked(&embed_hits), 2);
+        assert_eq!(result.url.path(), "/playlist/fresh");
+        let query = query_map(result.url.query().unwrap_or_default());
+        assert_eq!(query.get("token").map(String::as_str), Some("fresh-tok"));
+        assert_eq!(result.filename.as_deref(), Some("Retry Movie"));
         Ok(())
     }
 }

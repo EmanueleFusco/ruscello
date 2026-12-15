@@ -4,7 +4,7 @@ use ruscello_http::{
     DownloadOptions, ExpiredLinkResolver, HttpError, ResolvedLink, ResolvedTransfer, TransferLink,
     Url,
 };
-use ruscello_resolver::{BrowserLocale, Resolution, ResolveError, Resolver};
+use ruscello_resolver::{BrowserLocale, ManifestKind, Resolution, ResolveError, Resolver};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug)]
@@ -12,6 +12,7 @@ pub struct ResolvedDownload {
     link: TransferLink,
     cap: Option<NonZeroUsize>,
     filename: Option<String>,
+    manifest: Option<ManifestKind>,
     refresh: Arc<Refresh>,
 }
 
@@ -35,13 +36,17 @@ pub async fn resolve_download(
 }
 
 /// Configures plugin resolution and renewal for the standalone CLI and queued transfers.
+///
+/// Returns the manifest hint carried by the resolution, if any: callers reroute
+/// `Some(ManifestKind::Hls)` resolutions into the media pipeline instead of the
+/// segmented HTTP path (ADR-0016).
 pub async fn prepare_http_download(
     resolver: &Resolver,
     source: &Url,
     options: &mut DownloadOptions,
     hoster: bool,
     interactive: Option<BrowserLocale>,
-) -> Result<(), ResolveError> {
+) -> Result<Option<ManifestKind>, ResolveError> {
     let cancellation = options.cancellation.clone();
     let resolved = match prepare_download(resolver, source, &cancellation, hoster).await {
         Err(ResolveError::VerificationRequired) if interactive.is_some() => {
@@ -52,8 +57,10 @@ pub async fn prepare_http_download(
         }
         result => result?,
     };
-    if let Some(resolved) = resolved {
+    let manifest = if let Some(resolved) = resolved {
+        let manifest = resolved.manifest;
         resolved.apply(options);
+        manifest
     } else {
         let headers = resolver.session_headers(source);
         if !headers.is_empty() {
@@ -64,7 +71,8 @@ pub async fn prepare_http_download(
                 max_connections: None,
             });
         }
-    }
+        None
+    };
     options.expired_link_resolver = Some(Arc::new(Refresh {
         resolver: resolver.clone(),
         source: source.clone(),
@@ -72,7 +80,7 @@ pub async fn prepare_http_download(
         hoster,
         interactive,
     }));
-    Ok(())
+    Ok(manifest)
 }
 
 pub(super) async fn prepare_download(
@@ -89,10 +97,12 @@ pub(super) async fn prepare_download(
     };
     let cap = resolution.limits.connections;
     let filename = resolution.filename.clone();
+    let manifest = resolution.manifest;
     Ok(Some(ResolvedDownload {
         link: transfer_link(resolution),
         cap,
         filename,
+        manifest,
         refresh: Arc::new(Refresh {
             resolver: resolver.clone(),
             source: source.clone(),

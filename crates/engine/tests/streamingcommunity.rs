@@ -1,0 +1,343 @@
+//! End-to-end coverage of the StreamingCommunity reroute (ADR-0016): a watch
+//! page resolves through iframe and embed into a tokenised HLS master playlist
+//! with no `.m3u8` extension, which the engine must force into the media
+//! pipeline and download as a decrypted AES-128 stream. A plain HTTP control
+//! download proves the reroute plumbing leaves ordinary transfers alone.
+
+use std::{
+    error::Error,
+    fs,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use aes::cipher::{BlockModeEncrypt as _, KeyIvInit as _, block_padding::Pkcs7};
+use ruscello_core::{DownloadId, FileType, Source, Status};
+use ruscello_engine::{AddDownload, EngineEvent, EngineHandle, EngineOptions, Url};
+use ruscello_testkit::{FileSpec, Reply, StatusCode, TestServer, header};
+use tokio::time::timeout;
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+/// Single-variant master playlist served under a tokenised, extension-less URL.
+const MASTER_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+/sc/720.m3u8
+";
+
+/// Media playlist whose segments are AES-128-CBC encrypted with an explicit IV.
+const MEDIA_PLAYLIST: &str = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:4
+#EXT-X-KEY:METHOD=AES-128,URI=\"/sc/enc.key\",IV=0x000102030405060708090a0b0c0d0e0f
+#EXTINF:4.0,
+/sc/0.ts
+#EXTINF:4.0,
+/sc/1.ts
+#EXT-X-ENDLIST
+";
+
+/// AES-128-CBC/PKCS7 fixture helper mirroring the `ruscello-media` test setup.
+fn encrypt_aes128(key: &[u8; 16], iv: &[u8; 16], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let padded_len = ((plaintext.len() / 16) + 1) * 16;
+    let mut buf = vec![0_u8; padded_len];
+    buf[..plaintext.len()].copy_from_slice(plaintext);
+    let cipher = cbc::Encryptor::<aes::Aes128>::new_from_slices(key, iv)
+        .map_err(|error| format!("cipher init failed: {error}"))?;
+    let encrypted = cipher
+        .encrypt_padded::<Pkcs7>(&mut buf, plaintext.len())
+        .map_err(|error| format!("encrypt failed: {error}"))?;
+    Ok(encrypted.to_vec())
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Escapes a JSON value for a double-quoted HTML attribute, mirroring the
+/// watch pages' HTML-escaped `data-page` payload.
+fn html_attr(json: &serde_json::Value) -> String {
+    let mut escaped = String::new();
+    for ch in json.to_string().chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn query_map(query: &str) -> std::collections::BTreeMap<String, String> {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// Builds a movie watch page whose escaped `data-page` payload mirrors the
+/// StreamingCommunity shape verified on the live site. `origin` is the
+/// `scws_url` the plugin must honour instead of hard-coding a domain.
+fn watch_page(origin: &str, embed_url: &str, title: &str) -> String {
+    let payload = serde_json::json!({
+        "props": {
+            "embedUrl": embed_url,
+            "scws_url": origin,
+            "title": { "name": title },
+        },
+    });
+    let escaped = html_attr(&payload);
+    format!("<html><body><div id=\"app\" data-page=\"{escaped}\"></div></body></html>")
+}
+
+async fn wait_for_status(
+    events: &mut tokio::sync::broadcast::Receiver<EngineEvent>,
+    target_id: DownloadId,
+    target_status: Status,
+) -> TestResult {
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::StatusChanged { id, status })
+                    if id == target_id && status == target_status =>
+                {
+                    return Ok(());
+                }
+                Ok(EngineEvent::StatusChanged { id, status })
+                    if id == target_id && matches!(status, Status::Failed { .. }) =>
+                {
+                    return Err(format!("download failed unexpectedly: {status:?}").into());
+                }
+                Ok(_) => {}
+                Err(error) => return Err(Box::new(error) as Box<dyn Error>),
+            }
+        }
+    })
+    .await?
+}
+#[tokio::test]
+async fn streaming_community_chain_downloads_decrypted_hls_stream() -> TestResult {
+    let server = TestServer::start().await?;
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().join("downloads");
+    fs::create_dir_all(&dest)?;
+
+    // Derive the server origin for the `scws_url` fixture: the plugin joins the
+    // master playlist against the page-provided origin, never a hard-coded one.
+    let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+    let origin = Url::parse(&probe)?.origin().ascii_serialization();
+
+    let key: [u8; 16] = *b"ruscello-aes-key";
+    let iv: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let plaintexts: [&[u8]; 2] = [b"SC-E2E-SEGMENT-ZERO|", b"SC-E2E-SEGMENT-ONE"];
+    let encrypted: Vec<Vec<u8>> = plaintexts
+        .iter()
+        .map(|plain| encrypt_aes128(&key, &iv, plain))
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("aes setup failed: {error}"))?;
+
+    // The embed page rejects requests without a Referer, mirroring the real
+    // site; the plugin must send the iframe URL as the Referer.
+    let embed_referer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let embed = server.route("/embed/xyz", {
+        let seen = Arc::clone(&embed_referer);
+        move |request| {
+            let referer = request
+                .headers
+                .get(header::REFERER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            *locked(&seen) = referer.clone();
+            match referer {
+                Some(_) => Reply::html(
+                    "<html><body><script>\n\
+                     window.streams = [ { name: 'Server1', active: false, url: '/playlist/900?cf=1' }, { name: 'Server2', active: true, url: '/playlist/900?cf=0' } ];\n\
+                     window.masterPlaylist = { params: { 'token': 'tok-e2e', 'expires': '1900000000', 'asn': 'AS424242', 'cf': '1' }, url: '/playlist/900' };\n\
+                     </script></body></html>",
+                ),
+                None => Reply::status(StatusCode::FORBIDDEN),
+            }
+        }
+    });
+    let _iframe = server.route("/it/iframe/abc", move |_| {
+        Reply::html(format!(
+            "<html><body><iframe src=\"{embed}\"></iframe></body></html>"
+        ))
+    });
+
+    // The master playlist URL carries no `.m3u8` extension: only the forced
+    // manifest hint can route this into the media pipeline.
+    let master_query_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let master_referer_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let _master = server.route("/playlist/900", {
+        let seen_query = Arc::clone(&master_query_seen);
+        let seen_referer = Arc::clone(&master_referer_seen);
+        move |request| {
+            *locked(&seen_query) = Some(request.uri.query().unwrap_or_default().to_owned());
+            *locked(&seen_referer) = request
+                .headers
+                .get(header::REFERER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            Reply::bytes(
+                "application/vnd.apple.mpegurl",
+                MASTER_PLAYLIST.as_bytes().to_vec(),
+            )
+        }
+    });
+    let _media_playlist = server.route("/sc/720.m3u8", |_| {
+        Reply::bytes(
+            "application/vnd.apple.mpegurl",
+            MEDIA_PLAYLIST.as_bytes().to_vec(),
+        )
+    });
+
+    let key_hits = Arc::new(AtomicUsize::new(0));
+    let _key = server.route("/sc/enc.key", {
+        let hits = Arc::clone(&key_hits);
+        move |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+            Reply::bytes("application/octet-stream", key.to_vec())
+        }
+    });
+    let segment_zero = encrypted[0].clone();
+    let segment_one = encrypted[1].clone();
+    let _segment_zero = server.route("/sc/0.ts", move |_| {
+        Reply::bytes("video/mp2t", segment_zero.clone())
+    });
+    let _segment_one = server.route("/sc/1.ts", move |_| {
+        Reply::bytes("video/mp2t", segment_one.clone())
+    });
+
+    let watch = server.route("/it/watch/123", {
+        let origin = origin.clone();
+        move |_| Reply::html(watch_page(&origin, "/it/iframe/abc", "Test Movie"))
+    });
+
+    // The default engine registers the builtin plugins, so the watch URL is
+    // resolved by the StreamingCommunity plugin without extra wiring.
+    let engine =
+        EngineHandle::start(EngineOptions::new(temp.path().join("queue.db"), dest)).await?;
+    let mut events = engine.subscribe();
+    let id = engine
+        .add(AddDownload::new(Source::Http { url: watch }))
+        .await?;
+    wait_for_status(&mut events, id, Status::Completed).await?;
+
+    let snapshot = engine.snapshot().await?;
+    let dl = snapshot
+        .downloads
+        .iter()
+        .find(|d| d.id == id)
+        .ok_or("missing completed download")?;
+    assert_eq!(dl.file_type, Some(FileType::Video));
+    let completed = dl.completed_path.as_ref().ok_or("missing completed_path")?;
+    // The resolved title plus the forced HLS extension name the output file.
+    assert_eq!(
+        completed.file_name().and_then(|name| name.to_str()),
+        Some("Test Movie.ts")
+    );
+    let mut expected = Vec::new();
+    for plain in plaintexts {
+        expected.extend_from_slice(plain);
+    }
+    assert_eq!(fs::read(completed)?, expected);
+
+    // The master playlist fetch carried the embed page as Referer and the
+    // token parameters of the masterPlaylist object.
+    let referer = locked(&master_referer_seen)
+        .clone()
+        .ok_or("master playlist was never fetched")?;
+    assert_eq!(referer, format!("{origin}/embed/xyz"));
+    let query = locked(&master_query_seen)
+        .clone()
+        .ok_or("master playlist query missing")?;
+    let query = query_map(&query);
+    assert_eq!(query.get("token").map(String::as_str), Some("tok-e2e"));
+    assert_eq!(query.get("expires").map(String::as_str), Some("1900000000"));
+    assert_eq!(query.get("asn").map(String::as_str), Some("AS424242"));
+    assert_eq!(query.get("cf").map(String::as_str), Some("1"));
+    // The embed fetch itself carried the iframe page as Referer.
+    assert_eq!(
+        locked(&embed_referer).as_deref(),
+        Some(format!("{origin}/it/iframe/abc").as_str())
+    );
+    // The public AES key was still fetched for the decryption.
+    assert!(key_hits.load(Ordering::Relaxed) >= 1);
+    engine.shutdown().await?;
+    Ok(())
+}
+#[tokio::test]
+async fn plain_http_download_stays_out_of_the_media_and_post_processing_paths() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().join("downloads");
+    fs::create_dir_all(&dest)?;
+    let server = TestServer::start().await?;
+    // The `/file/...` path matches no builtin hoster plugin, so the transfer
+    // must skip resolution and the media reroute entirely.
+    let file = server.file(FileSpec::random(31, 64 * 1024).filename("plain-control.bin"));
+    let expected = file.payload().bytes(0..file.payload().len());
+
+    let engine =
+        EngineHandle::start(EngineOptions::new(temp.path().join("queue.db"), dest)).await?;
+    let mut events = engine.subscribe();
+    let id = engine
+        .add(AddDownload::new(Source::Http {
+            url: file.url().to_owned(),
+        }))
+        .await?;
+
+    let mut saw_post_processing = false;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::StatusChanged {
+                    id: event_id,
+                    status: Status::PostProcessing,
+                }) if event_id == id => {
+                    saw_post_processing = true;
+                }
+                Ok(EngineEvent::StatusChanged {
+                    id: event_id,
+                    status,
+                }) if event_id == id && status == Status::Completed => break,
+                Ok(EngineEvent::StatusChanged {
+                    id: event_id,
+                    status: Status::Failed { reason },
+                }) if event_id == id => {
+                    return Err(format!("plain download failed: {reason:?}").into());
+                }
+                Ok(_) => {}
+                Err(error) => return Err(Box::new(error) as Box<dyn Error>),
+            }
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+
+    // A lone file with default settings has nothing to post-process: the
+    // download must go straight to Completed.
+    assert!(!saw_post_processing);
+    let completed = engine
+        .snapshot()
+        .await?
+        .downloads
+        .into_iter()
+        .find(|d| d.id == id)
+        .and_then(|d| d.completed_path)
+        .ok_or("missing final file")?;
+    assert_eq!(fs::read(completed)?, expected);
+    engine.shutdown().await?;
+    Ok(())
+}

@@ -81,6 +81,7 @@ pub(crate) fn direct(
         limits,
         expires: None,
         filename: None,
+        manifest: None,
     }
 }
 
