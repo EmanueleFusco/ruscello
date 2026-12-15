@@ -142,6 +142,101 @@ impl ruscello_resolver::HostPlugin for FixturePlugin {
     }
 }
 
+/// Fixture plugin resolving to a manual `Resolution`, optionally carrying a
+/// manifest hint (ADR-0016) so tests can exercise the reroute plumbing without
+/// a streaming host.
+#[derive(Debug)]
+struct ManifestHintPlugin {
+    manifest: Option<ruscello_resolver::ManifestKind>,
+    resolved_url: Url,
+}
+
+impl ruscello_resolver::HostPlugin for ManifestHintPlugin {
+    fn name(&self) -> &str {
+        "Manifest Hint Fixture"
+    }
+    fn matches(&self, url: &Url) -> bool {
+        url.path() == "/hint"
+    }
+    fn resolve<'a>(
+        &'a self,
+        _ctx: &'a ruscello_resolver::Context,
+        _url: &'a Url,
+    ) -> ruscello_resolver::ResolveFuture<'a, ruscello_resolver::Resolution> {
+        let manifest = self.manifest;
+        let resolved_url = self.resolved_url.clone();
+        Box::pin(async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::REFERER,
+                HeaderValue::from_static("https://watch.example/embed/xyz"),
+            );
+            Ok(ruscello_resolver::Resolution {
+                url: resolved_url,
+                headers,
+                limits: ruscello_resolver::HosterLimits::default(),
+                expires: None,
+                filename: Some("Hinted Movie".to_owned()),
+                manifest,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn prepare_http_download_propagates_manifest_hint() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let mut options = ruscello_engine::DownloadOptions {
+        directory: temp.path().to_owned(),
+        connections: std::num::NonZeroUsize::MIN,
+        ..Default::default()
+    };
+    let url = Url::parse("http://127.0.0.1/hint")?;
+    let resolved_url = Url::parse("https://media.example/playlist/900?token=tok-1")?;
+    let resolver = Resolver::new(None)?.with_plugin(ManifestHintPlugin {
+        manifest: Some(ruscello_engine::ManifestKind::Hls),
+        resolved_url: resolved_url.clone(),
+    });
+    let manifest =
+        ruscello_engine::prepare_http_download(&resolver, &url, &mut options, false, None).await?;
+    assert_eq!(manifest, Some(ruscello_engine::ManifestKind::Hls));
+    // The hint arrives together with the applied transfer link and filename.
+    let link = options.resolved.as_ref().ok_or("missing resolved link")?;
+    assert_eq!(link.url, resolved_url);
+    assert_eq!(
+        link.headers
+            .get(header::REFERER)
+            .and_then(|value| value.to_str().ok()),
+        Some("https://watch.example/embed/xyz")
+    );
+    assert_eq!(options.filename_hint.as_deref(), Some("Hinted Movie"));
+    assert!(options.expired_link_resolver.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepare_http_download_without_manifest_hint_stays_plain() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let mut options = ruscello_engine::DownloadOptions {
+        directory: temp.path().to_owned(),
+        connections: std::num::NonZeroUsize::MIN,
+        ..Default::default()
+    };
+    let url = Url::parse("http://127.0.0.1/hint")?;
+    let resolved_url = Url::parse("https://media.example/playlist/900?token=tok-1")?;
+    let resolver = Resolver::new(None)?.with_plugin(ManifestHintPlugin {
+        manifest: None,
+        resolved_url,
+    });
+    let manifest =
+        ruscello_engine::prepare_http_download(&resolver, &url, &mut options, false, None).await?;
+    // No hint: the resolution still applies, but no reroute is signalled.
+    assert_eq!(manifest, None);
+    assert!(options.resolved.is_some());
+    assert!(options.expired_link_resolver.is_some());
+    Ok(())
+}
+
 #[tokio::test]
 async fn refreshes_expired_link_and_cookie_without_discarding_written_bytes() -> TestResult {
     let temp = tempfile::tempdir()?;
