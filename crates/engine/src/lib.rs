@@ -58,8 +58,8 @@ pub use ruscello_platform::power::{
 pub use ruscello_resolver::{
     BrowserFailure, BrowserLocale, BrowserOptions, BrowserSession, Builtin, Candidate,
     CandidateGroup, ContainerFile, DlcKeyService, HosterAccount, HosterCredentials, ImportedLink,
-    ImportedPackage, InstalledBrowser, KeyringAccounts, PageAnalysis, ResolveError, Resolver,
-    ScoreReason, import_dlc, links,
+    ImportedPackage, InstalledBrowser, KeyringAccounts, ManifestKind, PageAnalysis, ResolveError,
+    Resolver, ScoreReason, import_dlc, links,
 };
 pub use ruscello_torrent::{
     PieceBucketState, TorrentDetailsSnapshot, TorrentError, TorrentFilePriority,

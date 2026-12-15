@@ -104,6 +104,16 @@ impl HosterLimits {
     };
 }
 
+/// Streaming manifest container hinted by a resolver plugin, independently of the URL shape.
+///
+/// Tokenised manifest URLs often carry no recognised extension, so extension-based
+/// detection cannot route them to the media pipeline (ADR-0016).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestKind {
+    /// Apple HTTP Live Streaming master playlist.
+    Hls,
+}
+
 #[derive(Clone)]
 pub struct Resolution {
     pub url: Url,
@@ -111,6 +121,7 @@ pub struct Resolution {
     pub limits: HosterLimits,
     pub expires: Option<SystemTime>,
     pub filename: Option<String>,
+    pub manifest: Option<ManifestKind>,
 }
 
 impl fmt::Debug for Resolution {
