@@ -13,7 +13,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), follow
 
 ### Security
 
-- Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659, and refresh yanked lockfile entries (`serde`, `pin-project-lite`, `owned_ttf_parser`).
+- Update `serde_json` to 1.0.157 for RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659, and refresh yanked lockfile entries (`serde`, `pin-project-lite`, `owned_ttf_parser` with `ab_glyph` 0.2.33).
 
 ## [1.1.1] - 2026-11-28
 
