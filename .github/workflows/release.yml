@@ -147,9 +147,9 @@ jobs:
           }
           $binaries = 'ruscello.exe','ruscello-webview.exe'
           foreach ($file in $binaries) {
-            Set-Content -NoNewline "$install\$file" 'Previous installation fixture'
-            Set-Content -NoNewline "$install\$file.old" 'Stale backup fixture'
-            Set-Content -NoNewline "$install\$file.new" 'Stale staging fixture'
+            [System.IO.File]::WriteAllText("$install\$file", 'Previous installation fixture')
+            [System.IO.File]::WriteAllText("$install\$file.old", 'Stale backup fixture')
+            [System.IO.File]::WriteAllText("$install\$file.new", 'Stale staging fixture')
           }
           $quitting = Start-Process -FilePath "$env:SystemRoot\System32\ping.exe" -ArgumentList "-n 8 127.0.0.1" -WindowStyle Hidden -PassThru
           $update = Start-Process -FilePath $output -ArgumentList "/S /UPDATE /WAITPID=$($quitting.Id) /D=$install" -PassThru
@@ -176,8 +176,11 @@ jobs:
           foreach ($attempt in 1..40) {
             $running = Get-Process -Name ruscello -ErrorAction SilentlyContinue |
               Where-Object { $_.Path -eq "$install\ruscello.exe" }
-            if (!$running) { break }
-            $running | Stop-Process -Force -ErrorAction SilentlyContinue
+            if ($running) {
+              $running | Stop-Process -Force -ErrorAction SilentlyContinue
+            } elseif ($attempt -ge 4) {
+              break
+            }
             Start-Sleep -Milliseconds 250
           }
           $running = Get-Process -Name ruscello -ErrorAction SilentlyContinue |
@@ -189,14 +192,14 @@ jobs:
           $sidecarBin = Join-Path $sidecarRoot 'bin'
           New-Item -ItemType Directory -Force $sidecarBin | Out-Null
           foreach ($file in 'yt-dlp.exe','ffmpeg.exe') {
-            Set-Content -NoNewline (Join-Path $sidecarBin $file) 'Managed sidecar fixture'
+            [System.IO.File]::WriteAllText((Join-Path $sidecarBin $file), 'Managed sidecar fixture')
           }
-          Set-Content -NoNewline (Join-Path $sidecarRoot 'state.json') '{"ytdlp_version":"fixture"}'
+          [System.IO.File]::WriteAllText((Join-Path $sidecarRoot 'state.json'), '{"ytdlp_version":"fixture"}')
           $database = Join-Path $dataRoot 'ruscello.db'
-          Set-Content -NoNewline $database 'Queue and history fixture'
+          [System.IO.File]::WriteAllText($database, 'Queue and history fixture')
           $customSidecar = Join-Path $env:RUNNER_TEMP 'ruscello-custom-ffmpeg.exe'
-          Set-Content -NoNewline $customSidecar 'Custom sidecar fixture'
-          Set-Content -NoNewline "$install\ruscello.exe.old" 'Stale backup fixture'
+          [System.IO.File]::WriteAllText($customSidecar, 'Custom sidecar fixture')
+          [System.IO.File]::WriteAllText("$install\ruscello.exe.old", 'Stale backup fixture')
 
           $uninstall = Start-Process -FilePath "$install\Uninstall.exe" -ArgumentList "/S" -Wait -PassThru
           if ($uninstall.ExitCode -ne 0) {

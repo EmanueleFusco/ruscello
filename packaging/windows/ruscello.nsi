@@ -59,31 +59,52 @@ Section "${PRODUCT_NAME}"
 
   ; Remove staging files and stale backups from interrupted or earlier runs.
   ; Leftover .exe.old files must not block a new installation or update.
-  Delete "$INSTDIR\ruscello.exe.new"
-  Delete "$INSTDIR\ruscello-webview.exe.new"
-
   StrCpy $0 0
+cleanDesktopStaging:
+  ClearErrors
+  Delete "$INSTDIR\ruscello.exe.new"
+  IfFileExists "$INSTDIR\ruscello.exe.new" 0 cleanHelperStaging
+  IntOp $0 $0 + 1
+  IntCmp $0 120 failed retryDesktopStaging failed
+retryDesktopStaging:
+  Sleep 250
+  Goto cleanDesktopStaging
+
+cleanHelperStaging:
+  StrCpy $0 0
+cleanHelperStagingLoop:
+  ClearErrors
+  Delete "$INSTDIR\ruscello-webview.exe.new"
+  IfFileExists "$INSTDIR\ruscello-webview.exe.new" 0 cleanDesktopBackup
+  IntOp $0 $0 + 1
+  IntCmp $0 120 failed retryHelperStaging failed
+retryHelperStaging:
+  Sleep 250
+  Goto cleanHelperStagingLoop
+
 cleanDesktopBackup:
-    ClearErrors
-    Delete "$INSTDIR\ruscello.exe.old"
-    IfFileExists "$INSTDIR\ruscello.exe.old" 0 cleanHelperBackup
-    IntOp $0 $0 + 1
-    IntCmp $0 120 failed retryDesktopBackup failed
+  StrCpy $0 0
+cleanDesktopBackupLoop:
+  ClearErrors
+  Delete "$INSTDIR\ruscello.exe.old"
+  IfFileExists "$INSTDIR\ruscello.exe.old" 0 cleanHelperBackup
+  IntOp $0 $0 + 1
+  IntCmp $0 120 failed retryDesktopBackup failed
 retryDesktopBackup:
-    Sleep 250
-    Goto cleanDesktopBackup
+  Sleep 250
+  Goto cleanDesktopBackupLoop
 
 cleanHelperBackup:
-    StrCpy $0 0
+  StrCpy $0 0
 cleanHelperBackupLoop:
-    ClearErrors
-    Delete "$INSTDIR\ruscello-webview.exe.old"
-    IfFileExists "$INSTDIR\ruscello-webview.exe.old" 0 stageFiles
-    IntOp $0 $0 + 1
-    IntCmp $0 120 failed retryHelperBackup failed
+  ClearErrors
+  Delete "$INSTDIR\ruscello-webview.exe.old"
+  IfFileExists "$INSTDIR\ruscello-webview.exe.old" 0 stageFiles
+  IntOp $0 $0 + 1
+  IntCmp $0 120 failed retryHelperBackup failed
 retryHelperBackup:
-    Sleep 250
-    Goto cleanHelperBackupLoop
+  Sleep 250
+  Goto cleanHelperBackupLoop
 
 stageFiles:
   ; Stage both files on the destination volume before changing the installation.
