@@ -179,6 +179,10 @@ impl HostPlugin for Builtin {
         }
     }
 
+    fn resolves_manifest(&self) -> bool {
+        matches!(self, Self::StreamingCommunity)
+    }
+
     fn resolve<'a>(&'a self, ctx: &'a Context, url: &'a Url) -> ResolveFuture<'a, Resolution> {
         Box::pin(self.run(ctx, url))
     }
@@ -913,7 +917,7 @@ fn playlist_params(source: &serde_json::Value, params: &mut Vec<(String, String)
     {
         params.push(("token".to_owned(), token.to_owned()));
     }
-    if let Some(expires) = source.get("expires").and_then(serde_json::Value::as_u64) {
+    if let Some(expires) = expires_seconds(source) {
         params.push(("expires".to_owned(), expires.to_string()));
     }
     if let Some(asn) = source
@@ -928,17 +932,23 @@ fn playlist_params(source: &serde_json::Value, params: &mut Vec<(String, String)
 /// Token expiry carried either at the top level or, like the live pages,
 /// inside the `params` object as a string or numeric epoch timestamp.
 fn playlist_expires(source: &serde_json::Value) -> Option<SystemTime> {
+    let seconds = expires_seconds(source)?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+}
+
+/// Epoch seconds of the source's `expires`, accepting either a JSON number or
+/// a numeric string at the top level or in its nested `params` object.
+fn expires_seconds(source: &serde_json::Value) -> Option<u64> {
     let value = source.get("expires").or_else(|| {
         source
             .get("params")
             .and_then(|params| params.get("expires"))
     })?;
-    let seconds = match value {
+    match value {
         serde_json::Value::String(value) => value.parse::<u64>().ok(),
         value => value.as_u64(),
     }
-    .filter(|seconds| *seconds > 0)?;
-    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+    .filter(|seconds| *seconds > 0)
 }
 
 /// Extracts the JavaScript object literal assigned to `window.<name>` (or
@@ -1882,6 +1892,49 @@ mod tests {
         assert_eq!(
             iframe_query.get("next_episode").map(String::as_str),
             Some("1")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn streaming_community_top_level_string_expires_is_forwarded() -> TestResult {
+        let server = TestServer::start().await?;
+        let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+        let origin = Url::parse(&probe)?.origin().ascii_serialization();
+        let _embed = server.route("/embed/string-expires", |request| {
+            if request.headers.contains_key(header::REFERER) {
+                Reply::html(
+                    "<html><body><script>\n\
+                     window.masterPlaylist = { url: '/playlist/string-expires', token: 's-tok', expires: '1900000010' };\n\
+                     </script></body></html>",
+                )
+            } else {
+                Reply::status(StatusCode::FORBIDDEN)
+            }
+        });
+        let _iframe = server.route("/it/iframe/string-expires", |_| {
+            Reply::html("<html><body><iframe src=\"/embed/string-expires\"></iframe></body></html>")
+        });
+        let watch = server.route("/it/watch/778", {
+            let origin = origin.clone();
+            move |_| {
+                Reply::html(watch_page(
+                    Some(origin.as_str()),
+                    "/it/iframe/string-expires",
+                    "String Expiry Movie",
+                    None,
+                ))
+            }
+        });
+        let ctx = Resolver::new(None)?.context(&CancellationToken::new());
+        let result = Builtin::StreamingCommunity
+            .resolve(&ctx, &Url::parse(&watch)?)
+            .await?;
+        let query = query_map(result.url.query().unwrap_or_default());
+        assert_eq!(query.get("expires").map(String::as_str), Some("1900000010"));
+        assert_eq!(
+            result.expires,
+            Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_900_000_010))
         );
         Ok(())
     }

@@ -142,6 +142,10 @@ pub trait HostPlugin: fmt::Debug + Send + Sync {
     fn requires_browser(&self) -> bool {
         false
     }
+    /// Whether resolution can return a media manifest hint (for example an HLS master playlist).
+    fn resolves_manifest(&self) -> bool {
+        false
+    }
     fn limits(&self) -> HosterLimits {
         HosterLimits::default()
     }
@@ -341,6 +345,12 @@ impl Resolver {
             .iter()
             .find(|plugin| plugin.matches(url))
             .map(AsRef::as_ref)
+    }
+
+    /// Returns whether the matching plugin can resolve `url` to an adaptive media manifest.
+    pub async fn resolves_media_manifest(&self, url: &Url) -> Result<bool, ResolveError> {
+        let recipes = recipes::load(self.recipes.as_deref()).await?;
+        Ok(find_plugin(&recipes, self, url).is_some_and(HostPlugin::resolves_manifest))
     }
 
     pub async fn limits(&self, url: &Url) -> Result<HosterLimits, ResolveError> {

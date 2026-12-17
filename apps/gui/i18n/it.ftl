@@ -355,6 +355,7 @@ media-format-best = Migliore
 media-format-audio-mp3 = Solo audio (MP3)
 media-playlist-summary = { $name } · { $selected } / { $total } elementi
 media-missing-sidecar = yt-dlp è necessario per analizzare questo link video. Configuralo in Impostazioni -> Integrazioni.
+media-missing-ffmpeg = ffmpeg è necessario per unire le tracce audio e video separate di questo link. Configuralo in Impostazioni -> Integrazioni.
 media-kind-hls = HLS
 media-kind-dash = DASH
 media-kind-ytdlp = Video
@@ -480,3 +481,5 @@ column-download-speed = Velocità download
 column-upload-speed = Velocità upload
 
 torrent-upload-payload-hint = L’upload misura i dati torrent inviati ai peer. I monitor di rete contano anche il traffico di protocollo.
+log-media-native-merge = ffmpeg non è stato trovato; audio e video sono stati uniti in un file MPEG-TS.
+log-media-muxed-fallback = ffmpeg non è stato trovato; è stato selezionato un flusso con audio integrato al posto del formato richiesto con audio separato.

@@ -3,13 +3,24 @@
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following
 [Semantic Versioning](https://semver.org/). Versions follow `0.<milestone>.x` until the 1.0 release.
 
-## [Unreleased]
-
-## [1.2.0] - 2026-12-15
+## [1.2.0] - 2026-12-17
 
 ### Added
 
 - StreamingCommunity support: built-in plugin resolving watch pages to tokenized HLS master playlists (no hard-coded domains, whole-chain retry on 403/410 to renew short-lived embed tokens), automatically rerouted to the media pipeline for AES-128 HLS downloads (ADR-0016); series-aware SxxEyy filenames; offline resolver, engine, and CLI coverage.
+- Quality selection for StreamingCommunity watch pages across the engine, CLI (`inspect`/`get --format`), and GUI Add dialog: watch pages resolve to their HLS master before inspection, exposed variants (for example 720p/480p) are selectable, and the chosen preset/`variant_uri` is persisted and reapplied after token refresh during the reroute.
+- Native MPEG-TS remuxer (`crates/media/src/ts.rs`) that merges separate video and audio HLS tracks into one `.ts` when ffmpeg is unavailable, with no new dependencies and no transcoding.
+- Localized `MediaWarning` notifications in the CLI and GUI (log entry plus banner) for native MPEG-TS merges and muxed-variant fallbacks, plus a localized `ffmpeg required` inspection/diagnostic message and `MediaError::FfmpegRequired` mapping to `FailureReason::UnsupportedSource`.
+
+### Fixed
+
+- Stop writing video-only `.ts` files for split-audio HLS streams when ffmpeg is unavailable: separate MPEG-TS tracks are merged natively (with a warning), non-mergeable split streams fall back to a muxed variant (with a warning) or fail clearly with `FfmpegRequired` when none exists; DASH split streams without ffmpeg likewise fail clearly instead of emitting partial output.
+- Discover ffmpeg from a configured custom path (file or bare command), the managed sidecar, or the system `PATH`, including Windows `PATHEXT` lookup and quoted PATH entries; invalid custom paths now fall through instead of hiding a working managed or system binary.
+- Accept a top-level or nested `expires` value as either a JSON number or numeric string in StreamingCommunity embed payloads and forward it into the master playlist query parameters.
+- Parse `EXT-X-MEDIA` audio renditions that carry a non-standard `FORCED` attribute (as served by live StreamingCommunity/vixcloud masters) instead of silently dropping all audio groups; this restores separate-audio detection, the Audio Only format, and native TS merging on those streams.
+- Match persisted HLS `variant_uri`/format IDs after a StreamingCommunity token refresh by unique host-and-path match ignoring the rotated query string, while falling back to the preset on ambiguous matches, so the selected quality survives resolution refresh and reroutes.
+- Route watch-page URLs through resolver-based inspection/download in the CLI (`inspect`, `get`) and GUI preview/refine flow, merging resolver headers with session headers and applying the resolved filename/title; `MediaInspection` now reports `resolved_url` alongside the original `source_url`.
+- Keep GUI queue submissions of resolved watch pages on `Source::Hoster` so retries and restarts re-resolve fresh tokens while preserving the persisted media request (selected quality and title).
 
 ### Security
 

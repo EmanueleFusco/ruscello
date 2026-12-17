@@ -7,9 +7,9 @@ use iced::{
 };
 use ruscello_core::{Download, Source, Status, TorrentSource};
 use ruscello_engine::{
-    CandidateGroup, EngineLog, FormatPreset, MediaInspection, MediaKind, PieceBucketState,
-    PostProcessStage, ScoreReason, TorrentDetailsSnapshot, TorrentFilePriority, TorrentPeerState,
-    TorrentPeerTransport, TorrentPieceMap, TorrentTrackerStatus,
+    CandidateGroup, EngineLog, FormatPreset, MediaInspection, MediaKind, MediaWarning,
+    PieceBucketState, PostProcessStage, ScoreReason, TorrentDetailsSnapshot, TorrentFilePriority,
+    TorrentPeerState, TorrentPeerTransport, TorrentPieceMap, TorrentTrackerStatus,
 };
 
 use crate::{
@@ -1596,6 +1596,10 @@ pub(crate) fn log_key(message: EngineLog) -> &'static str {
         EngineLog::SchedulePausedQueue => "log-schedule-paused",
         EngineLog::ScheduleResumedQueue => "log-schedule-resumed",
         EngineLog::CompletionActionFailed => "log-completion-failed",
+        EngineLog::MediaWarning(MediaWarning::FfmpegMissingNativeMerge) => "log-media-native-merge",
+        EngineLog::MediaWarning(MediaWarning::FfmpegMissingMuxedFallback) => {
+            "log-media-muxed-fallback"
+        }
     }
 }
 
@@ -1866,6 +1870,7 @@ fn add_dialog<'a>(app: &'a App, dialog: &'a crate::add::Dialog) -> Element<'a, M
                 Some(Probe::Hoster(plugin)) => ("hoster-input", plugin.clone()),
                 Some(Probe::Media(_)) => ("media-input", String::new()),
                 Some(Probe::MediaMissingSidecar) => ("media-input", l.get("media-missing-sidecar")),
+                Some(Probe::MediaMissingFfmpeg) => ("media-input", l.get("media-missing-ffmpeg")),
                 Some(Probe::Unavailable) => ("probe-unavailable", String::new()),
                 Some(Probe::Verification) => ("waiting-user", String::new()),
                 Some(Probe::AccountRequired) => ("hoster-input", l.get("hoster-token-required")),

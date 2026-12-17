@@ -14,15 +14,15 @@ use ruscello_http::{
 };
 use ruscello_storage::QueueEntry;
 use tokio::{
-    sync::watch,
+    sync::{broadcast, watch},
     time::{self, Instant, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    BandwidthContext, DiskPolicy, EngineError, Limits, ManifestKind, MediaEngine, MediaError,
-    MediaKind, MediaPhase, MediaRequest, MediaTransferJob, RECOVERY_FOLDER, SidecarSettings,
-    disk::Preparation, file_types, media_bridge,
+    BandwidthContext, DiskPolicy, EngineError, EngineEvent, EngineLog, Limits, ManifestKind,
+    MediaEngine, MediaError, MediaKind, MediaPhase, MediaTransferJob, MediaWarning,
+    RECOVERY_FOLDER, SidecarSettings, disk::Preparation, file_types, media_bridge,
 };
 
 #[derive(Debug)]
@@ -42,6 +42,20 @@ pub(super) struct Context {
     pub disk: DiskPolicy,
     pub ftp_credentials: Option<FtpCredentials>,
     pub ftp_root_certificates: Vec<Vec<u8>>,
+    pub events: broadcast::Sender<EngineEvent>,
+}
+
+fn warning_callback(
+    events: &broadcast::Sender<EngineEvent>,
+    id: DownloadId,
+) -> impl Fn(MediaWarning) + Send + Sync + 'static {
+    let events = events.clone();
+    move |warning| {
+        let _ = events.send(EngineEvent::Log {
+            id: Some(id),
+            message: EngineLog::MediaWarning(warning),
+        });
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -110,7 +124,9 @@ impl TransferError {
                     FailureReason::Network
                 } else if matches!(
                     error,
-                    MediaError::InvalidUrl(_) | MediaError::UnsupportedManifest(_)
+                    MediaError::InvalidUrl(_)
+                        | MediaError::UnsupportedManifest(_)
+                        | MediaError::FfmpegRequired
                 ) {
                     FailureReason::UnsupportedSource
                 } else if matches!(error, MediaError::ChecksumMismatch { .. }) {
@@ -323,22 +339,33 @@ pub(super) async fn run(
                     let Some(link) = options.resolved.clone() else {
                         return Err(HttpError::ResolutionFailed.into());
                     };
-                    let request = MediaRequest {
-                        // The resolved manifest URL carries no `.m3u8` extension, so
-                        // the kind must be forced instead of inferred (ADR-0016).
-                        kind: MediaKind::Hls,
-                        headers: link
-                            .headers
+                    let mut request =
+                        media_bridge::from_queue_state(entry.media.as_ref(), &link.url);
+                    // The resolved manifest URL carries no `.m3u8` extension, so
+                    // the kind must be forced instead of inferred (ADR-0016).
+                    request.kind = MediaKind::Hls;
+                    // Redirect/referer headers from the resolver are required to
+                    // fetch the manifest and segments; persisted custom headers
+                    // remain as fallback.
+                    let mut headers = link
+                        .headers
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            value
+                                .to_str()
+                                .ok()
+                                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                        })
+                        .collect::<Vec<_>>();
+                    for (name, value) in &request.headers {
+                        if !headers
                             .iter()
-                            .filter_map(|(name, value)| {
-                                value
-                                    .to_str()
-                                    .ok()
-                                    .map(|value| (name.as_str().to_owned(), value.to_owned()))
-                            })
-                            .collect(),
-                        ..MediaRequest::default()
-                    };
+                            .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+                        {
+                            headers.push((name.clone(), value.clone()));
+                        }
+                    }
+                    request.headers = headers;
                     let session_headers = context.resolver.session_headers(&link.url);
                     let default_connections = context.limits.connections_per_download;
                     let concurrency = entry
@@ -361,6 +388,7 @@ pub(super) async fn run(
                         let _ = phase_tx.send(next_phase);
                     };
                     let working = entry.working_directory.clone();
+                    let on_warning = warning_callback(&context.events, entry.download.id);
                     let job = MediaTransferJob {
                         url: &link.url,
                         request: &request,
@@ -374,6 +402,7 @@ pub(super) async fn run(
                         cancellation: &transfer_cancellation,
                         progress: Some(&progress),
                         on_phase: &on_phase,
+                        on_warning: &on_warning,
                     };
                     monitored_media_download(
                         &context.media,
@@ -460,6 +489,7 @@ pub(super) async fn run_media(
                 .as_deref()
                 .or(entry.download.filename.as_deref());
             let working = entry.working_directory.clone();
+            let on_warning = warning_callback(&context.events, entry.download.id);
             let job = MediaTransferJob {
                 url: &url,
                 request: &request,
@@ -473,6 +503,7 @@ pub(super) async fn run_media(
                 cancellation: &transfer_cancellation,
                 progress: Some(&progress),
                 on_phase: &on_phase,
+                on_warning: &on_warning,
             };
             monitored_media_download(
                 &context.media,

@@ -14,10 +14,12 @@ use quick_xml::{
 use reqwest::{Client, Url, header::HeaderMap};
 
 use crate::{
-    FormatPreset, MediaError, MediaFormat, MediaInspection, MediaKind, MediaPhase, ffmpeg,
+    FormatPreset, MediaError, MediaFormat, MediaInspection, MediaKind, MediaPhase, MediaWarning,
+    ffmpeg,
     hls::NativeStreamJob,
     net::{ensure_filename, fetch_bytes, report_progress, title_from_url},
     track::{SegmentEncryption, SegmentSource, TrackDownload, TrackPlan, download_track},
+    ts,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -101,6 +103,7 @@ struct ResolvedRep {
 pub(crate) async fn inspect(
     client: &Client,
     url: &Url,
+    title_hint: Option<&str>,
     headers: &HeaderMap,
     ffmpeg_available: bool,
     cancellation: &tokio_util::sync::CancellationToken,
@@ -109,27 +112,36 @@ pub(crate) async fn inspect(
     let mpd = parse_mpd(&bytes)?;
     let reps = resolve_representations(url, &mpd)?;
     let (videos, audios) = split_tracks(&reps);
-    let title = title_from_url(url);
+    let title = title_hint
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| title_from_url(url));
     let has_split_av = !videos.is_empty() && !audios.is_empty();
+    let best_audio = audios.first().copied();
+
+    if has_split_av {
+        let any_playable = videos
+            .iter()
+            .any(|video| video_playable(video, best_audio, has_split_av, ffmpeg_available));
+        if !any_playable {
+            return Err(MediaError::FfmpegRequired);
+        }
+    }
+
+    let playable_videos: Vec<&ResolvedRep> = videos
+        .iter()
+        .copied()
+        .filter(|video| video_playable(video, best_audio, has_split_av, ffmpeg_available))
+        .collect();
 
     let mut formats = Vec::new();
-    let best_video = videos.first();
-    let best_audio = audios.first();
-
-    let default_ext = if let Some(v) = best_video {
-        ext_from_mime(v.mime_type.as_deref(), true)
-    } else if let Some(a) = best_audio {
-        ext_from_mime(a.mime_type.as_deref(), false)
-    } else {
-        "mp4"
-    };
-
-    if let Some(best_v) = best_video {
+    if let Some(best_v) = playable_videos.first() {
         formats.push(MediaFormat {
             id: "best".to_owned(),
             label: "Best (Auto)".to_owned(),
             preset: FormatPreset::Best,
-            ext: ext_from_mime(best_v.mime_type.as_deref(), true).to_owned(),
+            ext: output_ext(best_v, has_split_av, ffmpeg_available).to_owned(),
             height: best_v.height,
             width: best_v.width,
             bandwidth_bps: Some(best_v.bandwidth + best_audio.map_or(0, |a| a.bandwidth)),
@@ -137,7 +149,7 @@ pub(crate) async fn inspect(
             vcodec: best_v.codecs.clone(),
             acodec: best_audio.and_then(|a| a.codecs.clone()),
             has_video: true,
-            has_audio: !has_split_av || ffmpeg_available,
+            has_audio: true,
             needs_merge: has_split_av,
             url: Some(url.as_str().to_owned()),
             audio_url: None,
@@ -146,7 +158,7 @@ pub(crate) async fn inspect(
         });
     }
 
-    for v in &videos {
+    for v in &playable_videos {
         let mbps = v.bandwidth as f64 / 1_000_000.0;
         let label = match (v.width, v.height) {
             (Some(_), Some(h)) => format!("{h}p ({mbps:.1} Mbps)"),
@@ -159,7 +171,7 @@ pub(crate) async fn inspect(
                 || FormatPreset::FormatId(v.id.clone()),
                 FormatPreset::MaxHeight,
             ),
-            ext: ext_from_mime(v.mime_type.as_deref(), true).to_owned(),
+            ext: output_ext(v, has_split_av, ffmpeg_available).to_owned(),
             height: v.height,
             width: v.width,
             bandwidth_bps: Some(v.bandwidth),
@@ -167,7 +179,7 @@ pub(crate) async fn inspect(
             vcodec: v.codecs.clone(),
             acodec: best_audio.and_then(|a| a.codecs.clone()),
             has_video: true,
-            has_audio: !has_split_av || ffmpeg_available,
+            has_audio: true,
             needs_merge: has_split_av,
             url: Some(url.as_str().to_owned()),
             audio_url: None,
@@ -207,17 +219,40 @@ pub(crate) async fn inspect(
     if formats.is_empty() {
         return Err(MediaError::NoSuitableFormat);
     }
+    let default_ext = formats[0].ext.clone();
 
     Ok(MediaInspection {
         source_url: url.as_str().to_owned(),
+        resolved_url: None,
         kind: MediaKind::Dash,
         title: title.clone(),
-        suggested_filename: ensure_filename(&title, default_ext),
+        suggested_filename: ensure_filename(&title, &default_ext),
         ffmpeg_available,
         formats,
         playlist_title: None,
         playlist_items: Vec::new(),
     })
+}
+
+/// Whether a split video representation can be delivered with audio using the
+/// available tools (ffmpeg or native MPEG-TS remuxing).
+fn video_playable(
+    video: &ResolvedRep,
+    audio: Option<&ResolvedRep>,
+    has_split_av: bool,
+    ffmpeg_available: bool,
+) -> bool {
+    !has_split_av
+        || ffmpeg_available
+        || audio.is_some_and(|audio| video.plan.init.is_none() && audio.plan.init.is_none())
+}
+
+fn output_ext(video: &ResolvedRep, has_split_av: bool, ffmpeg_available: bool) -> &'static str {
+    if has_split_av && !ffmpeg_available {
+        "ts"
+    } else {
+        ext_from_mime(video.mime_type.as_deref(), true)
+    }
 }
 
 /// Downloads a DASH MPD stream: separate video and audio tracks, optional `ffmpeg` remux.
@@ -235,7 +270,8 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
     let chosen_audio = job
         .dash_audio_id
         .and_then(|id| audios.iter().find(|a| a.id == id))
-        .or_else(|| audios.first());
+        .or_else(|| audios.first())
+        .copied();
 
     let audio_only = matches!(preset, FormatPreset::AudioOnly { .. }) || videos.is_empty();
     let base_name = job
@@ -274,8 +310,6 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
 
     let chosen_video =
         select_video(&videos, &preset, job.dash_video_id).ok_or(MediaError::NoSuitableFormat)?;
-    let ext = ext_from_mime(chosen_video.mime_type.as_deref(), true);
-    let ready_path = job.ready_dir.join(ensure_filename(&base_name, ext));
 
     let v_progress: Arc<dyn Fn(u64, Option<u64>) + Send + Sync> = {
         let sender = job.progress.cloned();
@@ -288,7 +322,16 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
         })
     };
 
-    if let (Some(audio_rep), Some(ffmpeg_bin)) = (chosen_audio, job.ffmpeg_bin) {
+    if let Some(audio_rep) = chosen_audio {
+        let native_ts = chosen_video.plan.init.is_none() && audio_rep.plan.init.is_none();
+        if job.ffmpeg_bin.is_none() && !native_ts {
+            // Separate fMP4 tracks cannot be combined without ffmpeg. Never
+            // silently download video-only output.
+            return Err(MediaError::FfmpegRequired);
+        }
+        let ext = output_ext(chosen_video, true, job.ffmpeg_bin.is_some());
+        let ready_path = job.ready_dir.join(ensure_filename(&base_name, ext));
+
         let video_track = staging_root.join("video-track.bin");
         let audio_track = staging_root.join("audio-track.bin");
 
@@ -330,34 +373,47 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
         .await?;
 
         (job.on_phase)(MediaPhase::PostProcessing);
-        ffmpeg::remux_av(
-            ffmpeg_bin,
-            &video_track,
-            &audio_track,
-            &ready_path,
-            job.cancellation,
-        )
-        .await?;
+        let remux_result = if let Some(ffmpeg_bin) = job.ffmpeg_bin {
+            ffmpeg::remux_av(
+                ffmpeg_bin,
+                &video_track,
+                &audio_track,
+                &ready_path,
+                job.cancellation,
+            )
+            .await
+        } else {
+            let result = ts::remux_ts_files(&video_track, &audio_track, &ready_path);
+            if result.is_ok() {
+                (job.on_warning)(MediaWarning::FfmpegMissingNativeMerge);
+            }
+            result.map_err(|error| match error {
+                MediaError::UnsupportedManifest(_) | MediaError::ManifestParse(_) => {
+                    MediaError::FfmpegRequired
+                }
+                other => other,
+            })
+        };
         let _ = fs::remove_file(&video_track);
         let _ = fs::remove_file(&audio_track);
-    } else {
-        if chosen_audio.is_some() {
-            tracing::debug!("ffmpeg sidecar unavailable; downloading DASH video track directly");
-        }
-        download_track(TrackDownload {
-            client: job.client,
-            headers: job.headers,
-            plan: &chosen_video.plan,
-            staging_dir: &staging_root.join("video"),
-            output_file: &ready_path,
-            concurrency: job.concurrency,
-            bandwidth: job.bandwidth,
-            cancellation: job.cancellation,
-            progress: v_progress,
-        })
-        .await?;
+        remux_result?;
+        return Ok(ready_path);
     }
 
+    let ext = ext_from_mime(chosen_video.mime_type.as_deref(), true);
+    let ready_path = job.ready_dir.join(ensure_filename(&base_name, ext));
+    download_track(TrackDownload {
+        client: job.client,
+        headers: job.headers,
+        plan: &chosen_video.plan,
+        staging_dir: &staging_root.join("video"),
+        output_file: &ready_path,
+        concurrency: job.concurrency,
+        bandwidth: job.bandwidth,
+        cancellation: job.cancellation,
+        progress: v_progress,
+    })
+    .await?;
     Ok(ready_path)
 }
 

@@ -18,8 +18,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    FormatPreset, MediaError, MediaFormat, MediaInspection, MediaKind, MediaPhase, PlaylistItem,
-    ffmpeg, hls,
+    FormatPreset, MediaError, MediaFormat, MediaInspection, MediaKind, MediaPhase, MediaWarning,
+    PlaylistItem, ffmpeg, hls,
     net::{
         BandwidthContext, ensure_filename, parse_http_url, report_progress, split_headers,
         write_netscape_cookies_file,
@@ -146,6 +146,7 @@ pub(crate) struct YtDlpJob<'a> {
     pub cancellation: &'a CancellationToken,
     pub progress: Option<&'a watch::Sender<ruscello_http::DownloadProgress>>,
     pub on_phase: &'a (dyn Fn(MediaPhase) + Send + Sync),
+    pub on_warning: &'a (dyn Fn(MediaWarning) + Send + Sync),
 }
 
 pub(crate) async fn download(job: YtDlpJob<'_>) -> Result<PathBuf, MediaError> {
@@ -212,6 +213,7 @@ pub(crate) async fn download(job: YtDlpJob<'_>) -> Result<PathBuf, MediaError> {
                 cancellation: job.cancellation,
                 progress: job.progress,
                 on_phase: job.on_phase,
+                on_warning: job.on_warning,
             })
             .await
         }
@@ -558,6 +560,7 @@ fn parse_info_json(source_url: &Url, raw: RawInfoJson, ffmpeg_available: bool) -
 
         return MediaInspection {
             source_url: source_url.as_str().to_owned(),
+            resolved_url: None,
             kind: MediaKind::YtDlp,
             title: title.clone(),
             suggested_filename: sanitize_filename(&title),
@@ -676,6 +679,7 @@ fn parse_info_json(source_url: &Url, raw: RawInfoJson, ffmpeg_available: bool) -
 
     MediaInspection {
         source_url: source_url.as_str().to_owned(),
+        resolved_url: None,
         kind: MediaKind::YtDlp,
         title: title.clone(),
         suggested_filename: ensure_filename(&title, &best_ext),

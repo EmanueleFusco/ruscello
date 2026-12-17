@@ -475,12 +475,11 @@ impl AlternativeMedia {
         let default = is_yes!(attrs, "DEFAULT");
         let autoselect = is_yes!(attrs, "AUTOSELECT");
 
-        if media_type != AlternativeMediaType::Subtitles && attrs.contains_key("FORCED") {
-            return Err(String::from(
-                "FORCED attribute must not be included in non-SUBTITLE Alternative Medias",
-            ));
-        }
-        let forced = is_yes!(attrs, "FORCED");
+        // Some live servers (observed on StreamingCommunity/vixcloud) emit
+        // FORCED=NO on AUDIO renditions even though RFC 8216 restricts FORCED
+        // to SUBTITLES. Rejecting the tag drops every audio rendition, so keep
+        // the flag only for subtitles and ignore it elsewhere.
+        let forced = media_type == AlternativeMediaType::Subtitles && is_yes!(attrs, "FORCED");
 
         if media_type != AlternativeMediaType::ClosedCaptions && attrs.contains_key("INSTREAM-ID") {
             return Err(String::from("INSTREAM-ID attribute must not be included in non-CLOSED-CAPTIONS Alternative Medias"));

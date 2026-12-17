@@ -16,9 +16,12 @@ use std::{
 
 use aes::cipher::{BlockModeEncrypt as _, KeyIvInit as _, block_padding::Pkcs7};
 use ruscello_core::{DownloadId, FileType, Source, Status};
-use ruscello_engine::{AddDownload, EngineEvent, EngineHandle, EngineOptions, Url};
+use ruscello_engine::{
+    AddDownload, EngineEvent, EngineHandle, EngineOptions, MediaKind, MediaRequest, Url,
+};
 use ruscello_testkit::{FileSpec, Reply, StatusCode, TestServer, header};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -278,6 +281,170 @@ async fn streaming_community_chain_downloads_decrypted_hls_stream() -> TestResul
     engine.shutdown().await?;
     Ok(())
 }
+#[tokio::test]
+async fn streaming_community_inspection_keeps_selected_quality_across_token_refresh() -> TestResult
+{
+    let server = TestServer::start().await?;
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().join("downloads");
+    fs::create_dir_all(&dest)?;
+
+    let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+    let origin = Url::parse(&probe)?.origin().ascii_serialization();
+
+    // Each resolution embeds a fresh token, mirroring the live expiry refresh.
+    let embed_hits = Arc::new(AtomicUsize::new(0));
+    let embed = {
+        let hits = Arc::clone(&embed_hits);
+        server.route("/embed/refresh", move |request| {
+            if !request.headers.contains_key(header::REFERER) {
+                return Reply::status(StatusCode::FORBIDDEN);
+            }
+            let token = if hits.fetch_add(1, Ordering::AcqRel) == 0 {
+                "tok-old"
+            } else {
+                "tok-new"
+            };
+            Reply::html(format!(
+                "<html><body><script>\n\
+                 window.masterPlaylist = {{ params: {{ 'token': '{token}', 'expires': '1900000000' }}, url: '/playlist/refresh' }};\n\
+                 </script></body></html>"
+            ))
+        })
+    };
+    let _iframe = server.route("/it/iframe/refresh", move |_| {
+        Reply::html(format!(
+            "<html><body><iframe src=\"{embed}\"></iframe></body></html>"
+        ))
+    });
+
+    let master_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let _master = server.route("/playlist/refresh", {
+        let seen = Arc::clone(&master_tokens);
+        move |request| {
+            let token = query_map(request.uri.query().unwrap_or_default())
+                .remove("token")
+                .unwrap_or_default();
+            locked(&seen).push(token.clone());
+            let master = format!(
+                "#EXTM3U\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720\n\
+/sc-refresh/720.m3u8?token={token}\n\
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480\n\
+/sc-refresh/480.m3u8?token={token}\n"
+            );
+            Reply::bytes("application/vnd.apple.mpegurl", master.into_bytes())
+        }
+    });
+
+    let variant_480_tokens: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let _media_720 = server.route("/sc-refresh/720.m3u8", |_| {
+        Reply::bytes(
+            "application/vnd.apple.mpegurl",
+            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/sc-refresh/720.ts\n#EXT-X-ENDLIST\n".to_vec(),
+        )
+    });
+    let _media_480 = server.route("/sc-refresh/480.m3u8", {
+        let seen = Arc::clone(&variant_480_tokens);
+        move |request| {
+            let token = query_map(request.uri.query().unwrap_or_default())
+                .remove("token")
+                .unwrap_or_default();
+            locked(&seen).push(token);
+            Reply::bytes(
+                "application/vnd.apple.mpegurl",
+                b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/sc-refresh/480.ts\n#EXT-X-ENDLIST\n".to_vec(),
+            )
+        }
+    });
+    let high_hits = Arc::new(AtomicUsize::new(0));
+    let _seg_720 = {
+        let hits = Arc::clone(&high_hits);
+        server.route("/sc-refresh/720.ts", move |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+            Reply::bytes("video/mp2t", b"WRONG_720".to_vec())
+        })
+    };
+    let _seg_480 = server.route("/sc-refresh/480.ts", |_| {
+        Reply::bytes("video/mp2t", b"SELECTED_480".to_vec())
+    });
+
+    let watch = server.route("/it/watch/777", {
+        let origin = origin.clone();
+        move |_| Reply::html(watch_page(&origin, "/it/iframe/refresh", "Refresh Movie"))
+    });
+    let watch_url = Url::parse(&watch)?;
+
+    let engine =
+        EngineHandle::start(EngineOptions::new(temp.path().join("queue.db"), dest)).await?;
+
+    let inspected = engine
+        .inspect_media_link(&watch_url, &CancellationToken::new())
+        .await?
+        .ok_or("expected watch page to resolve to a media manifest")?;
+    assert_eq!(inspected.kind, MediaKind::Hls);
+    assert_eq!(inspected.title, "Refresh Movie");
+    assert_eq!(inspected.source_url, watch_url.as_str());
+    assert!(
+        inspected
+            .resolved_url
+            .as_deref()
+            .is_some_and(|url| url.contains("token=tok-old")),
+        "resolved_url: {:?}",
+        inspected.resolved_url
+    );
+    let selected = inspected
+        .formats
+        .iter()
+        .find(|format| format.height == Some(480))
+        .ok_or("missing 480p format")?;
+    let variant_uri = selected.url.clone().ok_or("missing 480p variant url")?;
+    assert!(variant_uri.contains("token=tok-old"));
+    assert_eq!(selected.preset.as_selector(), "480p");
+
+    let mut req = AddDownload::new(Source::Hoster {
+        url: watch_url.to_string(),
+    });
+    req.filename_hint = Some(inspected.suggested_filename.clone());
+    req.media = Some(MediaRequest {
+        kind: MediaKind::Hls,
+        format_selector: Some(selected.preset.as_selector()),
+        title: Some(inspected.title.clone()),
+        variant_uri: Some(variant_uri),
+        ..MediaRequest::default()
+    });
+    let mut events = engine.subscribe();
+    let id = engine.add(req).await?;
+    wait_for_status(&mut events, id, Status::Completed).await?;
+
+    let completed = engine
+        .snapshot()
+        .await?
+        .downloads
+        .into_iter()
+        .find(|download| download.id == id)
+        .and_then(|download| download.completed_path)
+        .ok_or("missing completed file")?;
+    assert_eq!(
+        completed.file_name().and_then(|name| name.to_str()),
+        Some("Refresh Movie.ts")
+    );
+    assert_eq!(fs::read(completed)?, b"SELECTED_480");
+    assert_eq!(high_hits.load(Ordering::Relaxed), 0);
+    let tokens = locked(&variant_480_tokens).clone();
+    assert!(tokens.iter().any(|token| token == "tok-old"));
+    assert!(
+        tokens.last().map(String::as_str) == Some("tok-new"),
+        "expected refreshed variant token, saw {tokens:?}"
+    );
+    assert!(
+        embed_hits.load(Ordering::Acquire) >= 2,
+        "watch page should resolve at least twice"
+    );
+    engine.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn plain_http_download_stays_out_of_the_media_and_post_processing_paths() -> TestResult {
     let temp = tempfile::tempdir()?;

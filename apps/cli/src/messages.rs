@@ -29,6 +29,9 @@ pub(crate) struct Messages {
     rate_limited: &'static str,
     page_without_download: &'static str,
     sidecar_missing: &'static str,
+    pub(crate) ffmpeg_required: &'static str,
+    pub(crate) ffmpeg_missing_native_merge: &'static str,
+    pub(crate) ffmpeg_missing_muxed_fallback: &'static str,
     media_invalid: &'static str,
 }
 
@@ -65,6 +68,9 @@ const EN: Messages = Messages {
     rate_limited: "The server is limiting requests. Retry later or use fewer connections.",
     page_without_download: "This page did not provide a supported direct download. Use inspect or LinkGrabber to look for links.",
     sidecar_missing: "This media source requires an external sidecar binary (yt-dlp/ffmpeg). Pass --ytdlp/--ffmpeg or install it from the app Preferences.",
+    ffmpeg_required: "This media source has separate audio and video tracks and needs ffmpeg to combine them. Pass --ffmpeg or install it from the app Preferences.",
+    ffmpeg_missing_native_merge: "Warning: ffmpeg was not found; audio and video were merged into an MPEG-TS file.",
+    ffmpeg_missing_muxed_fallback: "Warning: ffmpeg was not found; selected a stream with embedded audio instead of the requested separate-audio format.",
     media_invalid: "The media stream or playlist manifest could not be parsed or is unsupported.",
 };
 
@@ -101,6 +107,9 @@ const IT: Messages = Messages {
     rate_limited: "Il server sta limitando le richieste. Riprova più tardi o usa meno connessioni.",
     page_without_download: "La pagina non ha fornito un download diretto supportato. Cerca i link con inspect o LinkGrabber.",
     sidecar_missing: "Questa sorgente richiede un binario opzionale (yt-dlp/ffmpeg). Passa --ytdlp/--ffmpeg oppure installalo dalle Impostazioni dell’app.",
+    ffmpeg_required: "Questa sorgente ha tracce audio e video separate e richiede ffmpeg per unirle. Passa --ffmpeg oppure installalo dalle Impostazioni dell’app.",
+    ffmpeg_missing_native_merge: "Avviso: ffmpeg non è stato trovato; audio e video sono stati uniti in un file MPEG-TS.",
+    ffmpeg_missing_muxed_fallback: "Avviso: ffmpeg non è stato trovato; è stato selezionato un flusso con audio integrato al posto del formato richiesto con audio separato.",
     media_invalid: "Il manifest o la playlist multimediale non è valido o non è supportato.",
 };
 
@@ -147,6 +156,7 @@ impl Messages {
                 MediaError::ConsentRequired(_) | MediaError::SidecarMissing(_) => {
                     self.sidecar_missing
                 }
+                MediaError::FfmpegRequired => self.ffmpeg_required,
                 MediaError::ChecksumMismatch { .. } => self.checksum_failed,
                 MediaError::ManifestParse(_) | MediaError::UnsupportedManifest(_) => {
                     self.media_invalid

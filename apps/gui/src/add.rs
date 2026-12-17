@@ -7,7 +7,7 @@ use std::{
 
 use ruscello_core::{CategoryId, Source, TorrentSource};
 use ruscello_engine::{
-    AddDownload, Candidate, CandidateGroup, ContainerFile, EngineHandle, ImportedLink,
+    AddDownload, Candidate, CandidateGroup, ContainerFile, EngineError, EngineHandle, ImportedLink,
     ImportedPackage, MediaError, MediaInspection, MediaKind, MediaRequest, PageAnalysis,
     ResolveError, TorrentInspection, Url, is_dash_url, is_hls_url, is_manifest_url, links,
 };
@@ -151,9 +151,22 @@ pub(crate) enum Probe {
     Web(String, Vec<Candidate>),
     Media(Box<MediaInspection>),
     MediaMissingSidecar,
+    MediaMissingFfmpeg,
     Unavailable,
     Verification,
     AccountRequired,
+}
+
+fn inspection_error(error: EngineError) -> Probe {
+    match error {
+        EngineError::Resolver(ResolveError::VerificationRequired) => Probe::Verification,
+        EngineError::Resolver(ResolveError::AccountRequired | ResolveError::Keyring) => {
+            Probe::AccountRequired
+        }
+        EngineError::Media(MediaError::SidecarMissing(_)) => Probe::MediaMissingSidecar,
+        EngineError::Media(MediaError::FfmpegRequired) => Probe::MediaMissingFfmpeg,
+        _ => Probe::Unavailable,
+    }
 }
 
 pub(crate) async fn inspect_media(
@@ -161,6 +174,23 @@ pub(crate) async fn inspect_media(
     url: Url,
     cancellation: CancellationToken,
 ) -> Probe {
+    if !is_manifest_url(&url) {
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            engine.inspect_media_link(&url, &cancellation),
+        )
+        .await
+        {
+            Ok(Ok(Some(info))) => return Probe::Media(Box::new(info)),
+            Ok(Err(error)) => {
+                let probe = inspection_error(error);
+                if !matches!(probe, Probe::Unavailable) {
+                    return probe;
+                }
+            }
+            _ => {}
+        }
+    }
     match tokio::time::timeout(
         Duration::from_secs(20),
         engine.inspect_media(&url, &cancellation),
@@ -168,9 +198,7 @@ pub(crate) async fn inspect_media(
     .await
     {
         Ok(Ok(info)) => Probe::Media(Box::new(info)),
-        Ok(Err(ruscello_engine::EngineError::Media(MediaError::SidecarMissing(_)))) => {
-            Probe::MediaMissingSidecar
-        }
+        Ok(Err(error)) => inspection_error(error),
         _ => Probe::Unavailable,
     }
 }
@@ -210,6 +238,10 @@ pub(crate) async fn probe(
                 ResolveError::AccountRequired | ResolveError::Keyring,
             )),
         )) => probe_result(Err(err)),
+        Ok(Ok(analysis @ PageAnalysis::Hoster { .. })) => {
+            let preview = probe_result(Ok(analysis));
+            refine_media_probe(engine, url, cancellation, preview).await
+        }
         Ok(Ok(analysis)) => probe_result(Ok(analysis)),
         Ok(Err(_)) | Err(_) => {
             if engine
@@ -221,6 +253,32 @@ pub(crate) async fn probe(
             }
             Probe::Unavailable
         }
+    }
+}
+
+/// Refines a hoster preview into a media preview when the resolver can expose
+/// an adaptive manifest for the URL (for example a StreamingCommunity watch page).
+pub(crate) async fn refine_media_probe(
+    engine: EngineHandle,
+    url: Url,
+    cancellation: CancellationToken,
+    probe: Probe,
+) -> Probe {
+    if !matches!(probe, Probe::Hoster(_)) {
+        return probe;
+    }
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        engine.inspect_media_link(&url, &cancellation),
+    )
+    .await
+    {
+        Ok(Ok(Some(info))) => Probe::Media(Box::new(info)),
+        Ok(Err(error)) => match inspection_error(error) {
+            Probe::Unavailable => probe,
+            mapped => mapped,
+        },
+        _ => probe,
     }
 }
 
@@ -715,9 +773,7 @@ impl Dialog {
                         let selected_fmt = info.formats.iter().find(|fmt| fmt.id == selector);
                         let mut request =
                             self.link_request(url, Some(info.suggested_filename.clone()), None)?;
-                        request.source = Source::Media {
-                            url: url.to_string(),
-                        };
+                        request.source = media_source(url, info);
                         request.media = Some(Self::build_media_request(
                             info,
                             &selector,
@@ -847,6 +903,21 @@ impl Dialog {
         request.filename_hint = filename;
         request.size_hint = size;
         Some(request)
+    }
+}
+
+fn media_source(url: &Url, info: &MediaInspection) -> Source {
+    if info.resolved_url.is_some() && !is_manifest_url(url) {
+        // Manifest-backed watch pages must resolve again on every attempt so
+        // expired tokens are renewed; the persisted media metadata re-applies
+        // the selected quality after the reroute.
+        Source::Hoster {
+            url: url.to_string(),
+        }
+    } else {
+        Source::Media {
+            url: url.to_string(),
+        }
     }
 }
 

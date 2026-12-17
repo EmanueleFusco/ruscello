@@ -14,9 +14,10 @@ use std::{
 use ruscello_engine::{
     BandwidthContext, BrowserLocale, BrowserOptions, ChecksumAlgorithm, ContainerFile,
     DownloadOptions, DownloadProgress, EngineHandle, ExpectedChecksum, FtpCredentials,
-    HttpDownloader, HttpError, ManifestKind, MediaEngine, MediaError, MediaKind, MediaRequest,
-    MediaTransferJob, PageAnalysis, ResolveError, Resolver, SidecarEndpoints, SidecarSettings, Url,
-    is_dash_url, is_hls_url, is_manifest_url, prepare_http_download, sanitize_ftp_url,
+    HttpDownloader, HttpError, ManifestKind, MediaEngine, MediaError, MediaInspection, MediaKind,
+    MediaRequest, MediaTransferJob, MediaWarning, PageAnalysis, ResolveError, Resolver,
+    SidecarEndpoints, SidecarSettings, Url, is_dash_url, is_hls_url, is_manifest_url,
+    prepare_http_download, sanitize_ftp_url,
 };
 use ruscello_platform::{language::Language, logging, paths::AppPaths};
 use tokio::sync::watch;
@@ -120,63 +121,60 @@ async fn run(mut arguments: Arguments, language: Language) -> anyhow::Result<Pat
     let cancellation = arguments.options.cancellation.clone();
     let resolver = resolver()?;
     let is_ftp = matches!(arguments.url.scheme(), "ftp" | "ftps");
-    let is_media = !is_ftp
-        && (arguments.format.is_some()
-            || arguments.ytdlp.is_some()
-            || is_manifest_url(&arguments.url));
     let transfer = async {
-        if is_media {
-            run_media_download(&downloader, &resolver, &arguments, None).await
-        } else {
-            let target_url = if is_ftp {
-                let mut credentials = (!arguments.url.username().is_empty()
-                    || arguments.url.password().is_some())
-                .then(|| FtpCredentials {
-                    username: if arguments.url.username().is_empty() {
-                        "anonymous".to_owned()
-                    } else {
-                        arguments.url.username().to_owned()
-                    },
-                    password: arguments.url.password().unwrap_or_default().to_owned(),
+        if is_ftp {
+            let mut credentials = (!arguments.url.username().is_empty()
+                || arguments.url.password().is_some())
+            .then(|| FtpCredentials {
+                username: if arguments.url.username().is_empty() {
+                    "anonymous".to_owned()
+                } else {
+                    arguments.url.username().to_owned()
+                },
+                password: arguments.url.password().unwrap_or_default().to_owned(),
+            });
+            if arguments.ftp_user.is_some() || arguments.ftp_password.is_some() {
+                let existing = credentials.unwrap_or(FtpCredentials {
+                    username: "anonymous".to_owned(),
+                    password: String::new(),
                 });
-                if arguments.ftp_user.is_some() || arguments.ftp_password.is_some() {
-                    let existing = credentials.unwrap_or(FtpCredentials {
-                        username: "anonymous".to_owned(),
-                        password: String::new(),
-                    });
-                    credentials = Some(FtpCredentials {
-                        username: arguments.ftp_user.clone().unwrap_or(existing.username),
-                        password: arguments.ftp_password.clone().unwrap_or(existing.password),
-                    });
-                }
-                if credentials.is_some() {
-                    arguments.options.ftp_credentials = credentials;
-                }
-                sanitize_ftp_url(&arguments.url)
-            } else {
-                let manifest = prepare_http_download(
-                    &resolver,
-                    &arguments.url,
-                    &mut arguments.options,
-                    false,
-                    arguments.browser.then_some(browser_locale(language)),
-                )
-                .await?;
-                match manifest {
-                    // The resolution carries an HLS manifest hint: reroute
-                    // into the media pipeline (ADR-0016). The resolved link
-                    // lives in `options.resolved` and the kind is forced
-                    // there.
-                    Some(ManifestKind::Hls) => {
-                        return run_media_download(&downloader, &resolver, &arguments, manifest)
-                            .await;
-                    }
-                    None => {}
-                }
-                arguments.url.clone()
-            };
-            Ok(downloader.download(&target_url, arguments.options).await?)
+                credentials = Some(FtpCredentials {
+                    username: arguments.ftp_user.clone().unwrap_or(existing.username),
+                    password: arguments.ftp_password.clone().unwrap_or(existing.password),
+                });
+            }
+            if credentials.is_some() {
+                arguments.options.ftp_credentials = credentials;
+            }
+            let target_url = sanitize_ftp_url(&arguments.url);
+            return Ok(downloader.download(&target_url, arguments.options).await?);
         }
+        let direct_manifest = is_manifest_url(&arguments.url);
+        // An explicit `--ytdlp` on a non-manifest URL keeps the direct yt-dlp
+        // path; otherwise resolve first so watch pages can reroute into the
+        // media pipeline with the selected `--format` preserved (ADR-0016).
+        if arguments.ytdlp.is_some() && !direct_manifest {
+            return run_media_download(&downloader, &resolver, &arguments, None, language).await;
+        }
+        let manifest = prepare_http_download(
+            &resolver,
+            &arguments.url,
+            &mut arguments.options,
+            false,
+            arguments.browser.then_some(browser_locale(language)),
+        )
+        .await?;
+        if manifest.is_some()
+            || arguments.format.is_some()
+            || direct_manifest
+            || arguments.ytdlp.is_some()
+        {
+            return run_media_download(&downloader, &resolver, &arguments, manifest, language)
+                .await;
+        }
+        Ok(downloader
+            .download(&arguments.url, arguments.options)
+            .await?)
     };
     tokio::pin!(transfer);
     let result = tokio::select! {
@@ -202,7 +200,9 @@ async fn run_media_download(
     resolver: &Resolver,
     arguments: &Arguments,
     manifest: Option<ManifestKind>,
+    language: Language,
 ) -> anyhow::Result<PathBuf> {
+    let messages = messages::get(language);
     let settings = sidecar_settings(arguments.ytdlp.clone(), arguments.ffmpeg.clone());
     let data_root =
         discovered_data_dir().unwrap_or_else(|| arguments.options.directory.join(".ruscello-data"));
@@ -218,8 +218,8 @@ async fn run_media_download(
         // The resolved manifest URL carries no `.m3u8` extension, so the
         // kind must be forced instead of inferred (ADR-0016).
         Some(ManifestKind::Hls) => MediaKind::Hls,
-        None if is_hls_url(&arguments.url) => MediaKind::Hls,
-        None if is_dash_url(&arguments.url) => MediaKind::Dash,
+        None if is_hls_url(url) || is_hls_url(&arguments.url) => MediaKind::Hls,
+        None if is_dash_url(url) || is_dash_url(&arguments.url) => MediaKind::Dash,
         None => MediaKind::YtDlp,
     };
     let work_root = arguments
@@ -249,6 +249,10 @@ async fn run_media_download(
         global: arguments.options.bandwidth.clone(),
         ..BandwidthContext::default()
     };
+    let on_warning = |warning| match warning {
+        MediaWarning::FfmpegMissingNativeMerge => error(messages.ffmpeg_missing_native_merge),
+        MediaWarning::FfmpegMissingMuxedFallback => error(messages.ffmpeg_missing_muxed_fallback),
+    };
     let staged = media
         .download(MediaTransferJob {
             url,
@@ -263,6 +267,7 @@ async fn run_media_download(
             cancellation,
             progress: arguments.options.progress.as_ref(),
             on_phase: &|_| {},
+            on_warning: &on_warning,
         })
         .await?;
     let published = publish_staged_file(&staged, &arguments.options.directory)?;
@@ -356,6 +361,35 @@ fn browser_locale(language: Language) -> BrowserLocale {
     }
 }
 
+fn format_inspection(messages: &messages::Messages, inspected: MediaInspection) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} ({:?}): {}",
+        messages.media_label, inspected.kind, inspected.title
+    )];
+    if !inspected.formats.is_empty() {
+        lines.push(format!("{}:", messages.formats_heading));
+        for fmt in inspected.formats {
+            lines.push(format!("  - {}: {}", fmt.id, fmt.label));
+        }
+    }
+    if !inspected.playlist_items.is_empty() {
+        let pl_title = inspected
+            .playlist_title
+            .as_deref()
+            .unwrap_or(&inspected.title);
+        lines.push(format!(
+            "{} ({}): {}",
+            messages.playlist_heading,
+            inspected.playlist_items.len(),
+            pl_title
+        ));
+        for item in inspected.playlist_items {
+            lines.push(format!("  {}. {} - {}", item.index, item.title, item.url));
+        }
+    }
+    lines
+}
+
 async fn list_links(command: Command, language: Language) -> anyhow::Result<Vec<String>> {
     let messages = messages::get(language);
     match command {
@@ -365,6 +399,7 @@ async fn list_links(command: Command, language: Language) -> anyhow::Result<Vec<
             ytdlp,
             ffmpeg,
         } => {
+            let settings = sidecar_settings(ytdlp.clone(), ffmpeg);
             if is_manifest_url(&url) || ytdlp.is_some() {
                 let downloader = HttpDownloader::new()?;
                 let data_root = discovered_data_dir().unwrap_or_else(env::temp_dir);
@@ -372,38 +407,51 @@ async fn list_links(command: Command, language: Language) -> anyhow::Result<Vec<
                 let resolver = resolver()?;
                 let cancel = Default::default();
                 let headers = resolver.session_headers(&url);
-                let inspected = media
-                    .inspect(&url, &headers, &sidecar_settings(ytdlp, ffmpeg), &cancel)
-                    .await?;
-                let mut lines = vec![format!(
-                    "{} ({:?}): {}",
-                    messages.media_label, inspected.kind, inspected.title
-                )];
-                if !inspected.formats.is_empty() {
-                    lines.push(format!("{}:", messages.formats_heading));
-                    for fmt in inspected.formats {
-                        lines.push(format!("  - {}: {}", fmt.id, fmt.label));
-                    }
-                }
-                if !inspected.playlist_items.is_empty() {
-                    let pl_title = inspected
-                        .playlist_title
-                        .as_deref()
-                        .unwrap_or(&inspected.title);
-                    lines.push(format!(
-                        "{} ({}): {}",
-                        messages.playlist_heading,
-                        inspected.playlist_items.len(),
-                        pl_title
-                    ));
-                    for item in inspected.playlist_items {
-                        lines.push(format!("  {}. {} - {}", item.index, item.title, item.url));
-                    }
-                }
-                return Ok(lines);
+                let inspected = media.inspect(&url, &headers, &settings, &cancel).await?;
+                return Ok(format_inspection(messages, inspected));
             }
             let resolver = resolver()?;
             let cancellation = Default::default();
+            if resolver.resolves_media_manifest(&url).await? {
+                let mut resolved = resolver.resolve(&url, &cancellation).await;
+                if browser && matches!(resolved, Err(ResolveError::VerificationRequired)) {
+                    resolver
+                        .verify(&url, browser_locale(language), &cancellation)
+                        .await?;
+                    resolved = resolver.resolve(&url, &cancellation).await;
+                }
+                if let Some(resolution) = resolved?
+                    && let Some(manifest) = resolution.manifest
+                {
+                    let downloader = HttpDownloader::new()?;
+                    let data_root = discovered_data_dir().unwrap_or_else(env::temp_dir);
+                    let media =
+                        MediaEngine::new(downloader, data_root, SidecarEndpoints::default())?;
+                    let mut headers = resolution.headers.clone();
+                    let session_headers = resolver.session_headers(&resolution.url);
+                    for (name, value) in &session_headers {
+                        if !headers.contains_key(name) {
+                            headers.insert(name.clone(), value.clone());
+                        }
+                    }
+                    let kind = match manifest {
+                        ManifestKind::Hls => MediaKind::Hls,
+                    };
+                    let mut inspected = media
+                        .inspect_with_kind(
+                            &resolution.url,
+                            Some(kind),
+                            resolution.filename.as_deref(),
+                            &headers,
+                            &settings,
+                            &cancellation,
+                        )
+                        .await?;
+                    inspected.source_url = url.as_str().to_owned();
+                    inspected.resolved_url = Some(resolution.url.as_str().to_owned());
+                    return Ok(format_inspection(messages, inspected));
+                }
+            }
             let analysis = if browser {
                 let mut analysis = resolver.inspect_browser(&url, &cancellation).await;
                 if matches!(analysis, Err(ResolveError::VerificationRequired)) {
