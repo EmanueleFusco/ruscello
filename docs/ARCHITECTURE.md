@@ -141,6 +141,9 @@ expect_download = true
 
 ## Persistence
 
+- Managed optional sidecars (`yt-dlp`, `ffmpeg`) live under `<data_dir>/sidecars/bin` with version
+  metadata in `<data_dir>/sidecars/state.json`. On Windows, uninstall removes only those managed binaries
+  and sidecar state; `ruscello.db`, custom-path sidecars, and system-`PATH` binaries are preserved.
 - `<data_dir>/ruscello.db` (SQLite WAL): downloads, packages, categories, rules, settings, history.
 - Alongside each partial download: `filename.ext.rscpart` + `filename.ext.rscpart.ctl` (completed byte ranges,
   remote validators, hashed source identity, format version, CRC32). SQLite holds the logical queue view while the control

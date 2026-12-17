@@ -18,7 +18,10 @@ writers, reports checkpoint failures, and closes storage. The primary desktop in
 update after the GUI exits. Active transfers are eligible to resume on the next startup.
 
 - Windows uses a per-user NSIS installer with silent handoff and relaunch. It stages both executables and
-  retains the previous files until replacement succeeds.
+  retains the previous files until replacement succeeds. Installers and uninstallers clean stale staging
+  and `.exe.old` backups left by interrupted runs, and the uninstaller removes only sidecar binaries
+  Ruscello downloaded into its managed directory while preserving the queue database and custom or
+  system-`PATH` sidecars.
 - Linux replaces a writable AppImage with a same-filesystem rename. Debian packages are installed through
   the system package manager.
 - macOS copies the complete app bundle out of the verified DMG and swaps it into the original location.

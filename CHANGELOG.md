@@ -14,6 +14,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), follow
 
 ### Fixed
 
+- Clean stale Windows `.exe.old`/`.exe.new` staging and backup files before installing, retry locked backups without failing a completed update, and remove them during uninstall so leftover backups no longer block reinstall or upgrade.
+- Uninstall only Ruscello-managed `yt-dlp`/`ffmpeg` sidecars and sidecar state on Windows while preserving the SQLite download queue/history database and leaving custom-path or system-`PATH` sidecars untouched.
 - Stop writing video-only `.ts` files for split-audio HLS streams when ffmpeg is unavailable: separate MPEG-TS tracks are merged natively (with a warning), non-mergeable split streams fall back to a muxed variant (with a warning) or fail clearly with `FfmpegRequired` when none exists; DASH split streams without ffmpeg likewise fail clearly instead of emitting partial output.
 - Discover ffmpeg from a configured custom path (file or bare command), the managed sidecar, or the system `PATH`, including Windows `PATHEXT` lookup and quoted PATH entries; invalid custom paths now fall through instead of hiding a working managed or system binary.
 - Accept a top-level or nested `expires` value as either a JSON number or numeric string in StreamingCommunity embed payloads and forward it into the master playlist query parameters.
