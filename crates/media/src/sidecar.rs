@@ -464,20 +464,18 @@ fn resolve_direct_executable(path: &Path) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
+#[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        path.metadata()
+    use std::os::unix::fs::PermissionsExt as _;
+    path.is_file()
+        && path
+            .metadata()
             .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
 }
 
 async fn probe_sidecar_version(kind: SidecarKind, binary: &Path) -> Option<String> {
