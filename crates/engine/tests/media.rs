@@ -9,16 +9,154 @@ use std::{
     time::Duration,
 };
 
-use ruscello_core::{DownloadId, FileType, Source, Status};
+use ruscello_core::{DownloadId, FailureReason, FileType, Source, Status};
 use ruscello_engine::{
-    AddDownload, EngineEvent, EngineHandle, EngineOptions, MediaKind, MediaRequest,
-    SidecarSettings, Url,
+    AddDownload, EngineEvent, EngineHandle, EngineLog, EngineOptions, MediaKind, MediaRequest,
+    MediaWarning, SidecarSettings, Url,
 };
 use ruscello_testkit::{FileSpec, Reply, TestServer};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const TS_SYNC: u8 = 0x47;
+const TS_PACKET: usize = 188;
+
+fn crc32_mpeg(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in data {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04C1_1DB7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn encode_ts_timestamp(target: &mut [u8; 5], value: u64) {
+    let value = value & ((1_u64 << 33) - 1);
+    let prefix = target[0] & 0xF0;
+    target[0] = prefix | (((value >> 30) as u8 & 0x07) << 1) | 0x01;
+    target[1] = (value >> 22) as u8;
+    target[2] = (((value >> 15) as u8) & 0x7F) << 1 | 0x01;
+    target[3] = (value >> 7) as u8;
+    target[4] = ((value as u8) << 1) | 0x01;
+}
+
+fn ts_packet(pid: u16, pusi: bool, payload: &[u8], cc: u8) -> Vec<u8> {
+    let mut packet = vec![0xFF_u8; TS_PACKET];
+    packet[0] = TS_SYNC;
+    packet[1] = (if pusi { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1F);
+    packet[2] = pid as u8;
+    let take = payload.len().min(184);
+    if take == 184 {
+        packet[3] = 0x10 | (cc & 0x0F);
+        packet[4..188].copy_from_slice(&payload[..take]);
+    } else {
+        let af_len = 183 - take;
+        packet[3] = 0x30 | (cc & 0x0F);
+        packet[4] = af_len as u8;
+        if af_len >= 1 {
+            packet[5] = 0;
+        }
+        let start = 5 + af_len;
+        packet[start..start + take].copy_from_slice(&payload[..take]);
+    }
+    packet
+}
+
+fn build_pes(stream_id: u8, pts: u64, dts: u64, payload: &[u8]) -> Vec<u8> {
+    let mut data = vec![0x00, 0x00, 0x01, stream_id];
+    let header_data_len = 10_usize;
+    let total = 9 + header_data_len + payload.len();
+    data.extend_from_slice(&((total - 6) as u16).to_be_bytes());
+    data.push(0x80);
+    data.push(0xC0);
+    data.push(header_data_len as u8);
+    let mut pts_buf = [0x31, 0, 1, 0, 1];
+    encode_ts_timestamp(&mut pts_buf, pts);
+    data.extend_from_slice(&pts_buf);
+    let mut dts_buf = [0x11, 0, 1, 0, 1];
+    encode_ts_timestamp(&mut dts_buf, dts);
+    data.extend_from_slice(&dts_buf);
+    data.extend_from_slice(payload);
+    data
+}
+
+fn build_ts_track(stream_id: u8, pid: u16, stream_type: u8, frames: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let pmt_pid: u16 = 0x1000;
+    let mut pat = vec![
+        0x00,
+        0xB0,
+        13,
+        0x00,
+        0x01,
+        0xC1,
+        0x00,
+        0x00,
+        0x00,
+        0x01,
+        0xE0 | ((pmt_pid >> 8) as u8 & 0x1F),
+        pmt_pid as u8,
+    ];
+    pat.extend_from_slice(&crc32_mpeg(&pat).to_be_bytes());
+    let mut pmt = vec![
+        0x02,
+        0xB0,
+        0,
+        0x00,
+        0x01,
+        0xC1,
+        0x00,
+        0x00,
+        0xE0 | ((pid >> 8) as u8 & 0x1F),
+        pid as u8,
+        0xF0,
+        0x00,
+        stream_type,
+        0xE0 | ((pid >> 8) as u8 & 0x1F),
+        pid as u8,
+        0xF0,
+        0x00,
+    ];
+    let section_length = pmt.len() - 3 + 4;
+    pmt[1] = 0xB0 | ((section_length >> 8) as u8 & 0x0F);
+    pmt[2] = section_length as u8;
+    pmt.extend_from_slice(&crc32_mpeg(&pmt).to_be_bytes());
+    let mut bytes = Vec::new();
+    let mut psi_cc = 0_u8;
+    let push = |bytes: &mut Vec<u8>, pid: u16, payload: &[u8], cc: &mut u8| {
+        let mut first = true;
+        for chunk in payload.chunks(184) {
+            bytes.extend_from_slice(&ts_packet(pid, first, chunk, *cc));
+            first = false;
+            *cc = (*cc + 1) & 0x0F;
+        }
+    };
+    let mut pat_payload = vec![0];
+    pat_payload.extend_from_slice(&pat);
+    push(&mut bytes, 0, &pat_payload, &mut psi_cc);
+    let mut pmt_payload = vec![0];
+    pmt_payload.extend_from_slice(&pmt);
+    push(&mut bytes, pmt_pid, &pmt_payload, &mut psi_cc);
+    let mut stream_cc = 0_u8;
+    for (dts, frame) in frames {
+        let pes = build_pes(stream_id, *dts, *dts, frame);
+        push(&mut bytes, pid, &pes, &mut stream_cc);
+    }
+    bytes
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
 
 fn create_mock_ffmpeg(dir: &Path) -> TestResult<PathBuf> {
     #[cfg(unix)]
@@ -430,6 +568,158 @@ async fn engine_tracks_post_processing_during_dash_mux_and_groups_playlists_into
         assert_eq!(dl.package, Some(pkg.id));
     }
 
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn engine_reports_ffmpeg_missing_warning_for_native_ts_merge() -> TestResult {
+    let server = TestServer::start().await?;
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().join("downloads");
+    fs::create_dir_all(&dest)?;
+
+    let video = build_ts_track(0xE0, 0x100, 0x1B, &[(0, b"ENGINE-VIDEO".to_vec())]);
+    let audio = build_ts_track(0xC0, 0x101, 0x0F, &[(1800, b"ENGINE-AUDIO".to_vec())]);
+    server.route("/native/v.ts", move |_| {
+        Reply::bytes("video/mp2t", video.clone())
+    });
+    server.route("/native/a.ts", move |_| {
+        Reply::bytes("video/mp2t", audio.clone())
+    });
+    let video_playlist =
+        b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/native/v.ts\n#EXT-X-ENDLIST\n";
+    let audio_playlist =
+        b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/native/a.ts\n#EXT-X-ENDLIST\n";
+    server.route("/native/v.m3u8", move |_| {
+        Reply::bytes("application/vnd.apple.mpegurl", video_playlist.to_vec())
+    });
+    server.route("/native/a.m3u8", move |_| {
+        Reply::bytes("application/vnd.apple.mpegurl", audio_playlist.to_vec())
+    });
+    let master_url = server.route("/native/master.m3u8", |_| {
+        let master = "#EXTM3U\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",DEFAULT=YES,URI=\"/native/a.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO=\"audio\"\n\
+/native/v.m3u8\n";
+        Reply::bytes("application/vnd.apple.mpegurl", master.as_bytes().to_vec())
+    });
+
+    let engine =
+        EngineHandle::start(EngineOptions::new(temp.path().join("queue.db"), dest)).await?;
+    let mut events = engine.subscribe();
+    let mut req = AddDownload::new(Source::Media { url: master_url });
+    req.media = Some(MediaRequest {
+        kind: MediaKind::Hls,
+        format_selector: Some("720p".to_owned()),
+        title: Some("Native Warning".to_owned()),
+        ..MediaRequest::default()
+    });
+    let id = engine.add(req).await?;
+
+    let mut warning = None;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::Log {
+                    id: Some(event_id),
+                    message: EngineLog::MediaWarning(value),
+                }) if event_id == id => {
+                    warning = Some(value);
+                }
+                Ok(EngineEvent::StatusChanged {
+                    id: event_id,
+                    status: Status::Completed,
+                }) if event_id == id => break,
+                Ok(EngineEvent::StatusChanged {
+                    id: event_id,
+                    status: Status::Failed { reason },
+                }) if event_id == id => {
+                    return Err(format!("media download failed: {reason:?}").into());
+                }
+                Ok(_) => {}
+                Err(error) => return Err(Box::new(error) as Box<dyn Error>),
+            }
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await??;
+
+    assert_eq!(warning, Some(MediaWarning::FfmpegMissingNativeMerge));
+    let completed = engine
+        .snapshot()
+        .await?
+        .downloads
+        .into_iter()
+        .find(|download| download.id == id)
+        .and_then(|download| download.completed_path)
+        .ok_or("missing completed native merge")?;
+    assert_eq!(
+        completed.extension().and_then(|ext| ext.to_str()),
+        Some("ts")
+    );
+    let merged = fs::read(completed)?;
+    assert!(contains_bytes(&merged, b"ENGINE-VIDEO"));
+    assert!(contains_bytes(&merged, b"ENGINE-AUDIO"));
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn engine_classifies_ffmpeg_required_media_failure_as_unsupported_source() -> TestResult {
+    let server = TestServer::start().await?;
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().join("downloads");
+    fs::create_dir_all(&dest)?;
+
+    let video_playlist = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"/ffreq/v-init.mp4\"\n#EXTINF:4.0,\n/ffreq/v.m4s\n#EXT-X-ENDLIST\n";
+    let audio_playlist = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"/ffreq/a-init.mp4\"\n#EXTINF:4.0,\n/ffreq/a.m4s\n#EXT-X-ENDLIST\n";
+    server.route("/ffreq/v.m3u8", move |_| {
+        Reply::bytes("application/vnd.apple.mpegurl", video_playlist.to_vec())
+    });
+    server.route("/ffreq/a.m3u8", move |_| {
+        Reply::bytes("application/vnd.apple.mpegurl", audio_playlist.to_vec())
+    });
+    let master_url = server.route("/ffreq/master.m3u8", |_| {
+        let master = "#EXTM3U\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",DEFAULT=YES,URI=\"/ffreq/a.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO=\"audio\"\n\
+/ffreq/v.m3u8\n";
+        Reply::bytes("application/vnd.apple.mpegurl", master.as_bytes().to_vec())
+    });
+
+    let engine =
+        EngineHandle::start(EngineOptions::new(temp.path().join("queue.db"), dest)).await?;
+    let mut events = engine.subscribe();
+    let mut req = AddDownload::new(Source::Media { url: master_url });
+    req.media = Some(MediaRequest {
+        kind: MediaKind::Hls,
+        format_selector: Some("720p".to_owned()),
+        title: Some("Needs Ffmpeg".to_owned()),
+        ..MediaRequest::default()
+    });
+    let id = engine.add(req).await?;
+
+    let reason = timeout(Duration::from_secs(10), async {
+        loop {
+            match events.recv().await {
+                Ok(EngineEvent::StatusChanged {
+                    id: event_id,
+                    status: Status::Failed { reason },
+                }) if event_id == id => return Ok::<_, Box<dyn Error>>(reason),
+                Ok(EngineEvent::StatusChanged {
+                    id: event_id,
+                    status: Status::Completed,
+                }) if event_id == id => {
+                    return Err("split fMP4 download unexpectedly completed".into());
+                }
+                Ok(_) => {}
+                Err(error) => return Err(Box::new(error) as Box<dyn Error>),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(reason, FailureReason::UnsupportedSource);
     engine.shutdown().await?;
     Ok(())
 }

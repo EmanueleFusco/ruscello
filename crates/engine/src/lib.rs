@@ -47,9 +47,9 @@ pub use ruscello_http::{
 };
 pub use ruscello_media::{
     BandwidthContext, FormatPreset, HeaderMap, MediaEngine, MediaError, MediaFormat,
-    MediaInspection, MediaKind, MediaPhase, MediaRequest, MediaTransferJob, PlaylistItem,
-    SidecarBinaryStatus, SidecarEndpoints, SidecarKind, SidecarSettings, SidecarsStatus,
-    is_dash_url, is_hls_url, is_manifest_url,
+    MediaInspection, MediaKind, MediaPhase, MediaRequest, MediaTransferJob, MediaWarning,
+    PlaylistItem, SidecarBinaryStatus, SidecarEndpoints, SidecarKind, SidecarSettings,
+    SidecarsStatus, is_dash_url, is_hls_url, is_manifest_url,
 };
 pub use ruscello_platform::power::{
     NoopSleepInhibitor, PowerController, PowerError, QueueCompletionAction, SleepInhibitor,

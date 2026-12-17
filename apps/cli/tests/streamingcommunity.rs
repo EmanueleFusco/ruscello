@@ -52,27 +52,43 @@ async fn cli_reroutes_streamingcommunity_watch_page_to_media_pipeline() -> TestR
     let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
     let origin = Url::parse(&probe)?.origin().ascii_serialization();
 
-    let _segment_zero = server.route("/sc-cli/0.ts", |_| {
-        Reply::bytes("video/mp2t", b"CLI-SEG0-".to_vec())
+    let seg_720_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seg_480_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _segment_zero = {
+        let hits = Arc::clone(&seg_720_hits);
+        server.route("/sc-cli/0.ts", move |_| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Reply::bytes("video/mp2t", b"CLI-SEG0-".to_vec())
+        })
+    };
+    let _segment_one = {
+        let hits = Arc::clone(&seg_720_hits);
+        server.route("/sc-cli/1.ts", move |_| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Reply::bytes("video/mp2t", b"CLI-SEG1".to_vec())
+        })
+    };
+    let _segment_480_zero = {
+        let hits = Arc::clone(&seg_480_hits);
+        server.route("/sc-cli/480/0.ts", move |_| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Reply::bytes("video/mp2t", b"CLI-480-SEG0-".to_vec())
+        })
+    };
+    let _segment_480_one = {
+        let hits = Arc::clone(&seg_480_hits);
+        server.route("/sc-cli/480/1.ts", move |_| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Reply::bytes("video/mp2t", b"CLI-480-SEG1".to_vec())
+        })
+    };
+    let media_playlist = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/sc-cli/0.ts\n#EXTINF:4.0,\n/sc-cli/1.ts\n#EXT-X-ENDLIST\n";
+    let media_playlist_480 = b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/sc-cli/480/0.ts\n#EXTINF:4.0,\n/sc-cli/480/1.ts\n#EXT-X-ENDLIST\n";
+    let _media_playlist_720 = server.route("/sc-cli/720.m3u8", move |_| {
+        Reply::bytes("application/vnd.apple.mpegurl", media_playlist.to_vec())
     });
-    let _segment_one = server.route("/sc-cli/1.ts", |_| {
-        Reply::bytes("video/mp2t", b"CLI-SEG1".to_vec())
-    });
-    let _media_playlist = server.route("/sc-cli/720.m3u8", |_| {
-        let playlist = "\
-#EXTM3U
-#EXT-X-VERSION:3
-#EXT-X-TARGETDURATION:4
-#EXTINF:4.0,
-/sc-cli/0.ts
-#EXTINF:4.0,
-/sc-cli/1.ts
-#EXT-X-ENDLIST
-";
-        Reply::bytes(
-            "application/vnd.apple.mpegurl",
-            playlist.as_bytes().to_vec(),
-        )
+    let _media_playlist_480 = server.route("/sc-cli/480.m3u8", move |_| {
+        Reply::bytes("application/vnd.apple.mpegurl", media_playlist_480.to_vec())
     });
 
     let master_query: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -91,6 +107,8 @@ async fn cli_reroutes_streamingcommunity_watch_page_to_media_pipeline() -> TestR
 #EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
 /sc-cli/720.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480
+/sc-cli/480.m3u8
 ";
             Reply::bytes("application/vnd.apple.mpegurl", master.as_bytes().to_vec())
         })
@@ -124,10 +142,45 @@ async fn cli_reroutes_streamingcommunity_watch_page_to_media_pipeline() -> TestR
         ))
     });
 
+    let inspect = timeout(
+        Duration::from_secs(20),
+        Command::new(env!("CARGO_BIN_EXE_ruscello-cli"))
+            .args(["--language", "en", "inspect", &watch])
+            .env("RUSCELLO_LOG_DIR", temp.path().join("logs"))
+            .env("RUSCELLO_DATA_DIR", temp.path().join("data"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await??;
+    assert!(
+        inspect.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let inspect_stdout = String::from_utf8_lossy(&inspect.stdout);
+    assert!(
+        inspect_stdout.contains("Media (Hls): CLI Movie"),
+        "unexpected inspect output: {inspect_stdout}"
+    );
+    assert!(inspect_stdout.contains("720p"));
+    assert!(inspect_stdout.contains("480p"));
+    assert_eq!(seg_720_hits.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(seg_480_hits.load(std::sync::atomic::Ordering::Relaxed), 0);
+
     let output = timeout(
         Duration::from_secs(20),
         Command::new(env!("CARGO_BIN_EXE_ruscello-cli"))
-            .args(["--language", "en", "get", &watch, "--quiet", "-o"])
+            .args([
+                "--language",
+                "en",
+                "get",
+                &watch,
+                "--format",
+                "480p",
+                "--quiet",
+                "-o",
+            ])
             .arg(&out_dir)
             .env("RUSCELLO_LOG_DIR", temp.path().join("logs"))
             .env("RUSCELLO_DATA_DIR", temp.path().join("data"))
@@ -146,7 +199,9 @@ async fn cli_reroutes_streamingcommunity_watch_page_to_media_pipeline() -> TestR
         written_path.file_name().and_then(|name| name.to_str()),
         Some("CLI Movie.ts")
     );
-    assert_eq!(fs::read(&written_path)?, b"CLI-SEG0-CLI-SEG1");
+    assert_eq!(fs::read(&written_path)?, b"CLI-480-SEG0-CLI-480-SEG1");
+    assert_eq!(seg_720_hits.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(seg_480_hits.load(std::sync::atomic::Ordering::Relaxed), 2);
 
     // The media pipeline fetched the extension-less master with the token
     // parameters and the embed page as Referer.

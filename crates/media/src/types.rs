@@ -168,6 +168,9 @@ pub struct PlaylistItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaInspection {
     pub source_url: String,
+    /// Resolved manifest URL when inspection resolved a hoster/watch page first.
+    #[serde(default)]
+    pub resolved_url: Option<String>,
     pub kind: MediaKind,
     pub title: String,
     pub suggested_filename: String,
@@ -202,4 +205,14 @@ impl MediaRequest {
 pub enum MediaPhase {
     Downloading,
     PostProcessing,
+}
+
+/// Non-fatal media condition surfaced to the user while a transfer runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaWarning {
+    /// `ffmpeg` is unavailable, so video and audio are merged natively into MPEG-TS.
+    FfmpegMissingNativeMerge,
+    /// `ffmpeg` is unavailable, so a stream with embedded audio was selected instead
+    /// of the requested separate-audio variant.
+    FfmpegMissingMuxedFallback,
 }

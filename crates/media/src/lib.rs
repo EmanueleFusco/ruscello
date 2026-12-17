@@ -13,6 +13,7 @@ mod net;
 mod sidecar;
 mod storage;
 mod track;
+mod ts;
 mod ytdlp;
 
 use std::path::Path;
@@ -27,8 +28,9 @@ pub use error::MediaError;
 pub use net::{BandwidthContext, is_dash_url, is_hls_url, is_manifest_url, split_headers};
 pub use sidecar::SidecarManager;
 pub use types::{
-    FormatPreset, MediaFormat, MediaInspection, MediaKind, MediaPhase, MediaRequest, PlaylistItem,
-    SidecarBinaryStatus, SidecarEndpoints, SidecarKind, SidecarSettings, SidecarsStatus,
+    FormatPreset, MediaFormat, MediaInspection, MediaKind, MediaPhase, MediaRequest, MediaWarning,
+    PlaylistItem, SidecarBinaryStatus, SidecarEndpoints, SidecarKind, SidecarSettings,
+    SidecarsStatus,
 };
 pub use ytdlp::parse_ytdlp_json;
 
@@ -48,6 +50,7 @@ pub struct MediaTransferJob<'a> {
     pub cancellation: &'a CancellationToken,
     pub progress: Option<&'a watch::Sender<ruscello_http::DownloadProgress>>,
     pub on_phase: &'a (dyn Fn(MediaPhase) + Send + Sync),
+    pub on_warning: &'a (dyn Fn(MediaWarning) + Send + Sync),
 }
 
 impl std::fmt::Debug for MediaTransferJob<'_> {
@@ -97,26 +100,46 @@ impl MediaEngine {
         settings: &SidecarSettings,
         cancellation: &CancellationToken,
     ) -> Result<MediaInspection, MediaError> {
+        self.inspect_with_kind(url, None, None, session_headers, settings, cancellation)
+            .await
+    }
+
+    /// Inspects a media URL with an optional forced manifest kind and title hint.
+    ///
+    /// Resolver plugins can hint an HLS/DASH manifest even when the resolved URL
+    /// has no `.m3u8`/`.mpd` suffix (ADR-0016); forcing the kind avoids relying
+    /// on extension or `HEAD` probing for those tokenised URLs.
+    pub async fn inspect_with_kind(
+        &self,
+        url: &Url,
+        kind: Option<MediaKind>,
+        title_hint: Option<&str>,
+        session_headers: &HeaderMap,
+        settings: &SidecarSettings,
+        cancellation: &CancellationToken,
+    ) -> Result<MediaInspection, MediaError> {
         let ffmpeg_bin = self
             .sidecars
             .resolve_binary(SidecarKind::Ffmpeg, settings)
             .map(|(path, _)| path);
         let ffmpeg_available = ffmpeg_bin.is_some();
 
-        if is_hls_url(url) {
+        if kind == Some(MediaKind::Hls) || (kind.is_none() && is_hls_url(url)) {
             return hls::inspect(
                 &self.client,
                 url,
+                title_hint,
                 session_headers,
                 ffmpeg_available,
                 cancellation,
             )
             .await;
         }
-        if is_dash_url(url) {
+        if kind == Some(MediaKind::Dash) || (kind.is_none() && is_dash_url(url)) {
             return dash::inspect(
                 &self.client,
                 url,
+                title_hint,
                 session_headers,
                 ffmpeg_available,
                 cancellation,
@@ -125,7 +148,9 @@ impl MediaEngine {
         }
 
         // Check response content-type quickly if URL has no .m3u8/.mpd suffix, else fall back to yt-dlp.
-        if let Some((ytdlp_bin, _)) = self.sidecars.resolve_binary(SidecarKind::YtDlp, settings) {
+        if matches!(kind, None | Some(MediaKind::YtDlp | MediaKind::Direct))
+            && let Some((ytdlp_bin, _)) = self.sidecars.resolve_binary(SidecarKind::YtDlp, settings)
+        {
             let _ = self
                 .sidecars
                 .maybe_auto_update_ytdlp(settings, &self.client, cancellation)
@@ -143,12 +168,15 @@ impl MediaEngine {
         }
 
         // Probe URL Content-Type in case a CDN serves .m3u8 or .mpd from an extensionless URL.
-        let head = self
-            .client
-            .head(url.clone())
-            .headers(session_headers.clone())
-            .send()
-            .await;
+        let head = if kind.is_none() {
+            self.client
+                .head(url.clone())
+                .headers(session_headers.clone())
+                .send()
+                .await
+        } else {
+            return Err(MediaError::SidecarMissing(SidecarKind::YtDlp));
+        };
         if let Ok(response) = head
             && let Some(mime) = response
                 .headers()
@@ -160,6 +188,7 @@ impl MediaEngine {
                 return hls::inspect(
                     &self.client,
                     url,
+                    title_hint,
                     session_headers,
                     ffmpeg_available,
                     cancellation,
@@ -170,6 +199,7 @@ impl MediaEngine {
                 return dash::inspect(
                     &self.client,
                     url,
+                    title_hint,
                     session_headers,
                     ffmpeg_available,
                     cancellation,
@@ -231,6 +261,7 @@ impl MediaEngine {
                     cancellation: job.cancellation,
                     progress: job.progress,
                     on_phase: job.on_phase,
+                    on_warning: job.on_warning,
                 })
                 .await
             }
@@ -252,6 +283,7 @@ impl MediaEngine {
                     cancellation: job.cancellation,
                     progress: job.progress,
                     on_phase: job.on_phase,
+                    on_warning: job.on_warning,
                 })
                 .await
             }
@@ -279,6 +311,7 @@ impl MediaEngine {
                     cancellation: job.cancellation,
                     progress: job.progress,
                     on_phase: job.on_phase,
+                    on_warning: job.on_warning,
                 })
                 .await
             }

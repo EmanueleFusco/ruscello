@@ -355,6 +355,7 @@ media-format-best = Best
 media-format-audio-mp3 = Audio Only (MP3)
 media-playlist-summary = { $name } · { $selected } / { $total } items
 media-missing-sidecar = yt-dlp is required to inspect this video link. Configure it in Settings -> Integrations.
+media-missing-ffmpeg = ffmpeg is required to combine separate audio and video tracks for this link. Configure it in Settings -> Integrations.
 media-kind-hls = HLS
 media-kind-dash = DASH
 media-kind-ytdlp = Video
@@ -480,3 +481,5 @@ column-download-speed = Download speed
 column-upload-speed = Upload speed
 
 torrent-upload-payload-hint = Upload measures torrent data sent to peers. Network monitors also count protocol traffic.
+log-media-native-merge = ffmpeg was not found; audio and video were merged into an MPEG-TS file.
+log-media-muxed-fallback = ffmpeg was not found; selected a stream with embedded audio instead of the requested separate-audio format.

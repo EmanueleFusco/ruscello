@@ -1,4 +1,6 @@
 use std::{
+    env,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -92,7 +94,12 @@ impl SidecarManager {
         }
     }
 
-    /// Returns the resolved binary path if configured via custom path or installed as a managed sidecar.
+    /// Returns the resolved binary path if configured via custom path,
+    /// installed as a managed sidecar, or available on the system `PATH`.
+    ///
+    /// Precedence: custom path (file or bare command on `PATH`) -> managed
+    /// sidecar -> system `PATH`. Invalid custom paths fall through so a
+    /// broken override cannot hide a working managed or system binary.
     pub fn resolve_binary(
         &self,
         kind: SidecarKind,
@@ -104,13 +111,24 @@ impl SidecarManager {
         };
         if let Some(path) = custom
             && !path.as_os_str().is_empty()
-            && path.is_file()
         {
-            return Some((path.clone(), false));
+            if let Some(found) = resolve_direct_executable(path) {
+                return Some((found, false));
+            }
+            // A configured bare command name (for example `ffmpeg`) may
+            // still resolve through PATH; a missing full path does not.
+            if path.components().count() == 1
+                && let Some(found) = find_in_path(path.as_os_str())
+            {
+                return Some((found, false));
+            }
         }
         let managed = self.bin_dir().join(Self::binary_filename(kind));
-        if managed.is_file() {
+        if is_executable_file(&managed) {
             return Some((managed, true));
+        }
+        if let Some(found) = find_in_path(OsStr::new(Self::binary_filename(kind))) {
+            return Some((found, false));
         }
         None
     }
@@ -353,6 +371,112 @@ impl SidecarManager {
             .map_err(|error| MediaError::Io(io::Error::other(error)))?;
         crate::storage::write_bytes_atomic(&self.state_path(), &dir, &json)?;
         Ok(())
+    }
+}
+
+/// Searches `PATH` for an executable file named `executable`. A custom path
+/// containing directory components is not searched on `PATH`.
+fn find_in_path(executable: &OsStr) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    find_in_path_with(executable, &path)
+}
+
+fn find_in_path_with(executable: &OsStr, path_var: &OsStr) -> Option<PathBuf> {
+    let name = Path::new(executable);
+    if name.components().count() != 1 {
+        return None;
+    }
+    find_in_dirs(env::split_paths(path_var), name.file_name()?)
+}
+
+/// Extensions tried when resolving a bare command name on Windows.
+fn path_extensions() -> Vec<OsString> {
+    #[cfg(windows)]
+    {
+        let raw = env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+        raw.to_string_lossy()
+            .split(';')
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(OsString::from)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+fn find_in_dirs<I>(dirs: I, file_name: &OsStr) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let extensions = path_extensions();
+    find_in_dirs_with_extensions(dirs, file_name, &extensions)
+}
+
+fn find_in_dirs_with_extensions<I>(
+    dirs: I,
+    file_name: &OsStr,
+    extensions: &[OsString],
+) -> Option<PathBuf>
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let has_extension = Path::new(file_name).extension().is_some();
+    let extensions = if has_extension { &[][..] } else { extensions };
+    dirs.into_iter()
+        .flat_map(|dir| {
+            // Windows PATH entries are sometimes quoted.
+            let raw = dir.to_string_lossy();
+            let trimmed = raw.trim().trim_matches('"');
+            let dir = if trimmed.is_empty() {
+                dir
+            } else if trimmed.len() != raw.trim().len() || raw.contains('"') {
+                PathBuf::from(trimmed)
+            } else {
+                dir
+            };
+            executable_candidates(&dir.join(file_name), extensions)
+        })
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn executable_candidates(base: &Path, extensions: &[OsString]) -> Vec<PathBuf> {
+    let mut candidates = vec![base.to_path_buf()];
+    if Path::new(base.file_name().unwrap_or_default())
+        .extension()
+        .is_none()
+    {
+        for extension in extensions {
+            let mut name = base.file_name().unwrap_or_default().to_os_string();
+            name.push(extension);
+            candidates.push(base.with_file_name(name));
+        }
+    }
+    candidates
+}
+
+fn resolve_direct_executable(path: &Path) -> Option<PathBuf> {
+    let extensions = path_extensions();
+    executable_candidates(path, &extensions)
+        .into_iter()
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        path.metadata()
+            .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
     }
 }
 
@@ -698,5 +822,111 @@ mod tests {
             parse_sha256_for_asset("badhash  yt-dlp_linux", "yt-dlp_linux"),
             None
         );
+    }
+    fn mark_executable(path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn finds_system_binary_on_path_directories() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        let name = SidecarManager::binary_filename(SidecarKind::Ffmpeg);
+        let exe = bin_dir.join(name);
+        fs::write(&exe, b"mock")?;
+        mark_executable(&exe)?;
+        let missing_dir = temp.path().join("missing");
+        let found = find_in_dirs(vec![missing_dir.clone(), bin_dir.clone()], OsStr::new(name));
+        assert_eq!(found, Some(exe.clone()));
+        let path_var = env::join_paths([missing_dir, bin_dir]).map_err(io::Error::other)?;
+        assert_eq!(
+            find_in_path_with(OsStr::new(name), &path_var),
+            Some(exe.clone())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn non_executable_files_are_not_resolved() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("ffmpeg");
+        fs::write(&file, b"not executable")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
+            assert!(!is_executable_file(&file));
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(is_executable_file(&file));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_style_extensions_are_probed_for_bare_names() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bin_dir = temp.path().join("bin");
+        fs::create_dir_all(&bin_dir)?;
+        let exe = bin_dir.join("ffmpeg.EXE");
+        fs::write(&exe, b"mock")?;
+        mark_executable(&exe)?;
+        let extensions = vec![OsString::from(".COM"), OsString::from(".EXE")];
+        let found = find_in_dirs_with_extensions(vec![bin_dir], OsStr::new("ffmpeg"), &extensions);
+        assert_eq!(found, Some(exe));
+        Ok(())
+    }
+
+    #[test]
+    fn custom_managed_and_invalid_custom_precedence() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let manager = SidecarManager::new(temp.path(), SidecarEndpoints::default());
+        let kind = SidecarKind::Ffmpeg;
+
+        let bin_dir = manager.bin_dir();
+        fs::create_dir_all(&bin_dir)?;
+        let managed = bin_dir.join(SidecarManager::binary_filename(kind));
+        fs::write(&managed, b"managed")?;
+        mark_executable(&managed)?;
+
+        let custom = temp.path().join("custom-ffmpeg");
+        fs::write(&custom, b"custom")?;
+        mark_executable(&custom)?;
+        let custom_settings = SidecarSettings {
+            ffmpeg_custom_path: Some(custom.clone()),
+            ..SidecarSettings::default()
+        };
+        assert_eq!(
+            manager.resolve_binary(kind, &custom_settings),
+            Some((custom, false))
+        );
+
+        let missing_custom = temp.path().join("missing-ffmpeg");
+        let missing_settings = SidecarSettings {
+            ffmpeg_custom_path: Some(missing_custom),
+            ..SidecarSettings::default()
+        };
+        assert_eq!(
+            manager.resolve_binary(kind, &missing_settings),
+            Some((managed.clone(), true))
+        );
+
+        let default_settings = SidecarSettings::default();
+        assert_eq!(
+            manager.resolve_binary(kind, &default_settings),
+            Some((managed, true))
+        );
+        Ok(())
     }
 }

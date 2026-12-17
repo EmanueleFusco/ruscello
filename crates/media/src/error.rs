@@ -23,6 +23,10 @@ pub enum MediaError {
     ConsentRequired(SidecarKind),
     #[error("{0} sidecar binary is not available")]
     SidecarMissing(SidecarKind),
+    #[error(
+        "ffmpeg is required to combine this stream's separate audio and video, but no ffmpeg binary is available"
+    )]
+    FfmpegRequired,
     #[error("sidecar SHA-256 verification failed: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("failed to extract sidecar archive: {0}")]

@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -17,9 +18,11 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    FormatPreset, MediaError, MediaFormat, MediaInspection, MediaKind, MediaPhase, ffmpeg,
+    FormatPreset, MediaError, MediaFormat, MediaInspection, MediaKind, MediaPhase, MediaWarning,
+    ffmpeg,
     net::{BandwidthContext, ensure_filename, fetch_bytes, report_progress, title_from_url},
     track::{SegmentEncryption, SegmentSource, TrackDownload, TrackPlan, download_track},
+    ts,
 };
 
 /// Parameters for executing a native HLS or DASH download into `ready_dir`.
@@ -40,61 +43,116 @@ pub(crate) struct NativeStreamJob<'a> {
     pub cancellation: &'a CancellationToken,
     pub progress: Option<&'a watch::Sender<ruscello_http::DownloadProgress>>,
     pub on_phase: &'a (dyn Fn(MediaPhase) + Send + Sync),
+    pub on_warning: &'a (dyn Fn(MediaWarning) + Send + Sync),
+}
+
+/// Packaging summary probed from a media playlist.
+#[derive(Debug, Clone, Copy)]
+struct PlaylistProbe {
+    is_fmp4: bool,
+    valid: bool,
+}
+
+/// Resolved metadata for one HLS video variant used during inspection.
+struct VariantMeta<'a> {
+    variant: &'a VariantStream,
+    resolved: Url,
+    audio_url: Option<Url>,
+    needs_merge: bool,
+    video_fmp4: bool,
+    playable: bool,
 }
 
 /// Inspects an HLS playlist URL (`.m3u8`) and returns selectable variants/formats.
 pub(crate) async fn inspect(
     client: &Client,
     url: &Url,
+    title_hint: Option<&str>,
     headers: &HeaderMap,
     ffmpeg_available: bool,
     cancellation: &CancellationToken,
 ) -> Result<MediaInspection, MediaError> {
     let bytes = fetch_bytes(client, url, headers, None, cancellation).await?;
     let playlist = parse_playlist(&bytes)?;
-    let title = title_from_url(url);
+    let title = title_hint
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| title_from_url(url));
 
     let (formats, default_ext) = match playlist {
         Playlist::MasterPlaylist(master) => {
             let variants = video_variants(&master);
+            let mut probes = HashMap::new();
+            let mut metas = Vec::with_capacity(variants.len());
+            for variant in &variants {
+                let Ok(resolved) = join_url(url, &variant.uri) else {
+                    continue;
+                };
+                let video_probe =
+                    probe_media_playlist(client, &resolved, headers, cancellation, &mut probes)
+                        .await;
+                let audio_raw = variant_audio_raw(&master, variant);
+                let audio_url = audio_raw.and_then(|raw| join_url(url, raw).ok());
+                let audio_probe = if let Some(ref audio_url) = audio_url {
+                    Some(
+                        probe_media_playlist(client, audio_url, headers, cancellation, &mut probes)
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                if cancellation.is_cancelled() {
+                    return Err(MediaError::Cancelled);
+                }
+                let needs_merge = audio_url.is_some();
+                let native_ts = needs_merge
+                    && video_probe.valid
+                    && !video_probe.is_fmp4
+                    && audio_probe.is_some_and(|probe| probe.valid && !probe.is_fmp4);
+                let playable = !needs_merge || ffmpeg_available || native_ts;
+                metas.push(VariantMeta {
+                    variant,
+                    resolved,
+                    audio_url,
+                    needs_merge,
+                    video_fmp4: video_probe.is_fmp4,
+                    playable,
+                });
+            }
+
+            if !variants.is_empty() && metas.iter().all(|meta| !meta.playable) {
+                return Err(MediaError::FfmpegRequired);
+            }
 
             let mut formats = Vec::new();
-            let top_needs_merge = variants.first().is_some_and(|v| {
-                v.audio
-                    .as_ref()
-                    .is_some_and(|group| find_audio_uri(&master.alternatives, group).is_some())
-            });
-
-            if let Some(top) = variants.first() {
+            if let Some(display) = metas.iter().find(|meta| meta.playable) {
                 formats.push(MediaFormat {
                     id: "best".to_owned(),
                     label: "Best (Auto)".to_owned(),
                     preset: FormatPreset::Best,
-                    ext: if top_needs_merge && ffmpeg_available {
-                        "mp4".to_owned()
-                    } else {
-                        "ts".to_owned()
-                    },
-                    height: top.resolution.map(|r| r.height as u32),
-                    width: top.resolution.map(|r| r.width as u32),
-                    bandwidth_bps: Some(top.bandwidth),
+                    ext: variant_ext(display, ffmpeg_available),
+                    height: display.variant.resolution.map(|r| r.height as u32),
+                    width: display.variant.resolution.map(|r| r.width as u32),
+                    bandwidth_bps: Some(display.variant.bandwidth),
                     filesize: None,
-                    vcodec: top.codecs.clone(),
+                    vcodec: display.variant.codecs.clone(),
                     acodec: None,
                     has_video: true,
                     has_audio: true,
-                    needs_merge: top_needs_merge,
-                    url: url.join(&top.uri).ok().map(Into::into),
-                    audio_url: None,
-                    audio_format_id: None,
+                    needs_merge: display.needs_merge,
+                    url: Some(display.resolved.as_str().to_owned()),
+                    audio_url: display.audio_url.as_ref().map(|u| u.as_str().to_owned()),
+                    audio_format_id: display.variant.audio.clone(),
                     headers: Vec::new(),
                 });
             }
 
-            for variant in variants {
-                let Ok(resolved) = url.join(&variant.uri) else {
+            for meta in &metas {
+                if !meta.playable {
                     continue;
-                };
+                }
+                let variant = meta.variant;
                 let height = variant.resolution.map(|r| r.height as u32);
                 let width = variant.resolution.map(|r| r.width as u32);
                 let mbps = variant.bandwidth as f64 / 1_000_000.0;
@@ -102,24 +160,14 @@ pub(crate) async fn inspect(
                     (Some(_), Some(h)) => format!("{h}p ({mbps:.1} Mbps)"),
                     _ => format!("{mbps:.1} Mbps"),
                 };
-                let audio_uri = variant
-                    .audio
-                    .as_deref()
-                    .and_then(|group| find_audio_uri(&master.alternatives, group))
-                    .and_then(|raw| url.join(raw).ok());
-                let needs_merge = audio_uri.is_some();
                 formats.push(MediaFormat {
-                    id: resolved.as_str().to_owned(),
+                    id: meta.resolved.as_str().to_owned(),
                     label: res_label,
                     preset: height.map_or(
-                        FormatPreset::FormatId(resolved.as_str().to_owned()),
+                        FormatPreset::FormatId(meta.resolved.as_str().to_owned()),
                         FormatPreset::MaxHeight,
                     ),
-                    ext: if needs_merge && ffmpeg_available {
-                        "mp4".to_owned()
-                    } else {
-                        "ts".to_owned()
-                    },
+                    ext: variant_ext(meta, ffmpeg_available),
                     height,
                     width,
                     bandwidth_bps: Some(variant.bandwidth),
@@ -127,18 +175,25 @@ pub(crate) async fn inspect(
                     vcodec: variant.codecs.clone(),
                     acodec: None,
                     has_video: true,
-                    has_audio: !needs_merge || ffmpeg_available,
-                    needs_merge,
-                    url: Some(resolved.as_str().to_owned()),
-                    audio_url: audio_uri.map(Into::into),
+                    has_audio: true,
+                    needs_merge: meta.needs_merge,
+                    url: Some(meta.resolved.as_str().to_owned()),
+                    audio_url: meta.audio_url.as_ref().map(|u| u.as_str().to_owned()),
                     audio_format_id: variant.audio.clone(),
                     headers: Vec::new(),
                 });
             }
 
             if let Some((raw_uri, rendition)) = audio_selection(&master)
-                && let Ok(audio_url) = url.join(raw_uri)
+                && let Ok(audio_url) = join_url(url, raw_uri)
             {
+                let audio_probe =
+                    probe_media_playlist(client, &audio_url, headers, cancellation, &mut probes)
+                        .await;
+                if cancellation.is_cancelled() {
+                    return Err(MediaError::Cancelled);
+                }
+                let ext = if audio_probe.is_fmp4 { "m4a" } else { "ts" };
                 formats.push(MediaFormat {
                     id: "audio".to_owned(),
                     label: rendition.map_or_else(
@@ -146,7 +201,7 @@ pub(crate) async fn inspect(
                         |audio| format!("Audio Only ({})", audio.name),
                     ),
                     preset: FormatPreset::AudioOnly { mp3: false },
-                    ext: "aac".to_owned(),
+                    ext: ext.to_owned(),
                     height: None,
                     width: None,
                     bandwidth_bps: None,
@@ -163,6 +218,9 @@ pub(crate) async fn inspect(
                 });
             }
 
+            if formats.is_empty() {
+                return Err(MediaError::NoSuitableFormat);
+            }
             let ext = formats
                 .first()
                 .map_or_else(|| "ts".to_owned(), |f| f.ext.clone());
@@ -198,6 +256,7 @@ pub(crate) async fn inspect(
 
     Ok(MediaInspection {
         source_url: url.as_str().to_owned(),
+        resolved_url: None,
         kind: MediaKind::Hls,
         title: title.clone(),
         suggested_filename: ensure_filename(&title, &default_ext),
@@ -206,6 +265,67 @@ pub(crate) async fn inspect(
         playlist_title: None,
         playlist_items: Vec::new(),
     })
+}
+
+fn variant_ext(meta: &VariantMeta<'_>, ffmpeg_available: bool) -> String {
+    if meta.needs_merge {
+        if ffmpeg_available { "mp4" } else { "ts" }.to_owned()
+    } else if meta.video_fmp4 {
+        "mp4".to_owned()
+    } else {
+        "ts".to_owned()
+    }
+}
+
+async fn probe_media_playlist(
+    client: &Client,
+    url: &Url,
+    headers: &HeaderMap,
+    cancellation: &CancellationToken,
+    cache: &mut HashMap<String, PlaylistProbe>,
+) -> PlaylistProbe {
+    let key = url.as_str().to_owned();
+    if let Some(probe) = cache.get(&key) {
+        return *probe;
+    }
+    let probe = match fetch_bytes(client, url, headers, None, cancellation).await {
+        Ok(bytes) => match parse_playlist(&bytes) {
+            Ok(Playlist::MediaPlaylist(media)) => PlaylistProbe {
+                is_fmp4: media.segments.iter().any(|seg| seg.map.is_some()),
+                valid: !media.segments.is_empty(),
+            },
+            Ok(Playlist::MasterPlaylist(_)) => PlaylistProbe {
+                is_fmp4: false,
+                valid: false,
+            },
+            Err(error) => {
+                tracing::debug!(%error, %url, "could not probe HLS media playlist");
+                PlaylistProbe {
+                    is_fmp4: false,
+                    valid: false,
+                }
+            }
+        },
+        Err(error) => {
+            tracing::debug!(%error, %url, "could not fetch HLS media playlist for probe");
+            PlaylistProbe {
+                is_fmp4: false,
+                valid: false,
+            }
+        }
+    };
+    cache.insert(key, probe);
+    probe
+}
+
+fn variant_audio_raw<'a>(
+    master: &'a MasterPlaylist,
+    variant: &'a VariantStream,
+) -> Option<&'a str> {
+    variant
+        .audio
+        .as_deref()
+        .and_then(|group| find_audio_uri(&master.alternatives, group))
 }
 
 /// Downloads an HLS stream (master or media playlist), handling AES-128 decryption, resume, and concatenation.
@@ -217,61 +337,70 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
         .format_selector
         .map(FormatPreset::parse)
         .unwrap_or_default();
+    let master = match &root_playlist {
+        Playlist::MasterPlaylist(master) => Some(master),
+        Playlist::MediaPlaylist(_) => None,
+    };
 
-    let (video_url, audio_url) = match root_playlist {
-        Playlist::MasterPlaylist(master) => select_master_streams(
-            job.url,
-            &master,
-            &preset,
-            job.variant_uri,
-            job.ffmpeg_bin.is_some(),
-        )?,
+    let (mut video_url, audio_url) = match &root_playlist {
+        Playlist::MasterPlaylist(master) => {
+            select_master_streams(job.url, master, &preset, job.variant_uri)?
+        }
         Playlist::MediaPlaylist(_) => (job.url.clone(), None),
     };
 
-    let video_bytes = if video_url == *job.url {
+    let mut video_bytes = if video_url == *job.url {
         bytes
     } else {
         fetch_bytes(job.client, &video_url, job.headers, None, job.cancellation).await?
     };
-    let Playlist::MediaPlaylist(video_media) = parse_playlist(&video_bytes)? else {
-        return Err(MediaError::ManifestParse(
-            "expected HLS media playlist from selected variant".to_owned(),
-        ));
-    };
+    let video_media = expect_media_playlist(parse_playlist(&video_bytes)?, "selected variant")?;
+    let mut video_plan = build_track_plan(&video_url, &video_media)?;
 
-    let video_plan = build_track_plan(&video_url, &video_media)?;
-    let uses_fmp4 = video_plan.init.is_some();
-
-    let audio_plan = if let Some(ref a_url) = audio_url
-        && job.ffmpeg_bin.is_some()
+    let mut audio_plan = if let Some(ref a_url) = audio_url
         && !matches!(preset, FormatPreset::AudioOnly { .. })
     {
         let audio_bytes =
             fetch_bytes(job.client, a_url, job.headers, None, job.cancellation).await?;
-        let Playlist::MediaPlaylist(audio_media) = parse_playlist(&audio_bytes)? else {
-            return Err(MediaError::ManifestParse(
-                "expected HLS media playlist for audio rendition".to_owned(),
-            ));
-        };
+        let audio_media = expect_media_playlist(parse_playlist(&audio_bytes)?, "audio rendition")?;
         Some((a_url.clone(), build_track_plan(a_url, &audio_media)?))
     } else {
         None
     };
 
-    let output_ext = if matches!(preset, FormatPreset::AudioOnly { .. }) {
-        if uses_fmp4 { "m4a" } else { "ts" }
-    } else if audio_plan.is_some() || uses_fmp4 {
-        "mp4"
-    } else {
-        "ts"
-    };
+    let native_ts_possible = audio_plan.is_some()
+        && video_plan.init.is_none()
+        && audio_plan
+            .as_ref()
+            .is_some_and(|(_, plan)| plan.init.is_none());
+
+    if audio_plan.is_some() && job.ffmpeg_bin.is_none() && !native_ts_possible {
+        // The selected variant cannot be natively remuxed (usually fMP4).
+        // Fall back to a variant that already carries audio if one exists,
+        // instead of silently writing a video-only file.
+        let Some(fallback_url) = master
+            .and_then(|master| select_muxed_fallback(job.url, master, &preset, job.variant_uri))
+        else {
+            return Err(MediaError::FfmpegRequired);
+        };
+        (job.on_warning)(MediaWarning::FfmpegMissingMuxedFallback);
+        tracing::debug!(
+            requested = %video_url,
+            selected = %fallback_url,
+            "ffmpeg unavailable for separate audio; using muxed HLS variant"
+        );
+        video_url = fallback_url;
+        video_bytes =
+            fetch_bytes(job.client, &video_url, job.headers, None, job.cancellation).await?;
+        let video_media = expect_media_playlist(parse_playlist(&video_bytes)?, "fallback variant")?;
+        video_plan = build_track_plan(&video_url, &video_media)?;
+        audio_plan = None;
+    }
+
     let base_name = job
         .filename_hint
         .map(str::to_owned)
         .unwrap_or_else(|| title_from_url(job.url));
-    let final_filename = ensure_filename(&base_name, output_ext);
-    let final_ready_path = job.ready_dir.join(&final_filename);
     fs::create_dir_all(job.ready_dir)?;
 
     let staging_root = job.working_dir.join("hls");
@@ -291,9 +420,7 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
         })
     };
 
-    if let Some((_, a_plan)) = audio_plan
-        && let Some(ffmpeg_bin) = job.ffmpeg_bin
-    {
+    if let Some((_, a_plan)) = audio_plan.as_ref() {
         let video_concat = staging_root.join("video-track.bin");
         let audio_concat = staging_root.join("audio-track.bin");
 
@@ -306,7 +433,7 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
             concurrency: job.concurrency,
             bandwidth: job.bandwidth,
             cancellation: job.cancellation,
-            progress: v_progress,
+            progress: v_progress.clone(),
         })
         .await?;
 
@@ -324,7 +451,7 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
         download_track(TrackDownload {
             client: job.client,
             headers: job.headers,
-            plan: &a_plan,
+            plan: a_plan,
             staging_dir: &staging_root.join("audio"),
             output_file: &audio_concat,
             concurrency: job.concurrency,
@@ -335,35 +462,112 @@ pub(crate) async fn download(job: NativeStreamJob<'_>) -> Result<PathBuf, MediaE
         .await?;
 
         (job.on_phase)(MediaPhase::PostProcessing);
-        ffmpeg::remux_av(
-            ffmpeg_bin,
-            &video_concat,
-            &audio_concat,
-            &final_ready_path,
-            job.cancellation,
-        )
-        .await?;
+        if let Some(ffmpeg_bin) = job.ffmpeg_bin {
+            let ready_path = job.ready_dir.join(ensure_filename(&base_name, "mp4"));
+            let remux_result = ffmpeg::remux_av(
+                ffmpeg_bin,
+                &video_concat,
+                &audio_concat,
+                &ready_path,
+                job.cancellation,
+            )
+            .await;
+            let _ = fs::remove_file(&video_concat);
+            let _ = fs::remove_file(&audio_concat);
+            remux_result?;
+            return Ok(ready_path);
+        }
+
+        let ready_path = job.ready_dir.join(ensure_filename(&base_name, "ts"));
+        let remux_result = ts::remux_ts_files(&video_concat, &audio_concat, &ready_path);
         let _ = fs::remove_file(&video_concat);
         let _ = fs::remove_file(&audio_concat);
-    } else {
-        if matches!(preset, FormatPreset::AudioOnly { .. }) && audio_url.is_none() {
-            tracing::debug!("No separate audio rendition found; downloading primary HLS stream");
+        match remux_result {
+            Ok(()) => {
+                (job.on_warning)(MediaWarning::FfmpegMissingNativeMerge);
+                Ok(ready_path)
+            }
+            Err(error) => {
+                let fallback_url = master.and_then(|master| {
+                    select_muxed_fallback(job.url, master, &preset, job.variant_uri)
+                });
+                let Some(fallback_url) = fallback_url else {
+                    return Err(match error {
+                        MediaError::UnsupportedManifest(_) | MediaError::ManifestParse(_) => {
+                            MediaError::FfmpegRequired
+                        }
+                        other => other,
+                    });
+                };
+                tracing::debug!(
+                    %error,
+                    requested = %video_url,
+                    selected = %fallback_url,
+                    "native MPEG-TS remux failed; using muxed HLS variant"
+                );
+                (job.on_warning)(MediaWarning::FfmpegMissingMuxedFallback);
+                video_url = fallback_url;
+                let fallback_bytes =
+                    fetch_bytes(job.client, &video_url, job.headers, None, job.cancellation)
+                        .await?;
+                let fallback_media =
+                    expect_media_playlist(parse_playlist(&fallback_bytes)?, "fallback variant")?;
+                let fallback_plan = build_track_plan(&video_url, &fallback_media)?;
+                let ext = if fallback_plan.init.is_some() {
+                    "mp4"
+                } else {
+                    "ts"
+                };
+                let fallback_path = job.ready_dir.join(ensure_filename(&base_name, ext));
+                audio_bytes_acc.store(0, Ordering::Relaxed);
+                download_track(TrackDownload {
+                    client: job.client,
+                    headers: job.headers,
+                    plan: &fallback_plan,
+                    staging_dir: &staging_root.join("fallback"),
+                    output_file: &fallback_path,
+                    concurrency: job.concurrency,
+                    bandwidth: job.bandwidth,
+                    cancellation: job.cancellation,
+                    progress: v_progress,
+                })
+                .await?;
+                Ok(fallback_path)
+            }
         }
+    } else {
+        let uses_fmp4 = video_plan.init.is_some();
+        let ext = if matches!(preset, FormatPreset::AudioOnly { .. }) {
+            if uses_fmp4 { "m4a" } else { "ts" }
+        } else if uses_fmp4 {
+            "mp4"
+        } else {
+            "ts"
+        };
+        let ready_path = job.ready_dir.join(ensure_filename(&base_name, ext));
         download_track(TrackDownload {
             client: job.client,
             headers: job.headers,
             plan: &video_plan,
             staging_dir: &staging_root.join("video"),
-            output_file: &final_ready_path,
+            output_file: &ready_path,
             concurrency: job.concurrency,
             bandwidth: job.bandwidth,
             cancellation: job.cancellation,
             progress: v_progress,
         })
         .await?;
+        Ok(ready_path)
     }
+}
 
-    Ok(final_ready_path)
+fn expect_media_playlist(playlist: Playlist, context: &str) -> Result<MediaPlaylist, MediaError> {
+    match playlist {
+        Playlist::MediaPlaylist(media) => Ok(media),
+        Playlist::MasterPlaylist(_) => Err(MediaError::ManifestParse(format!(
+            "expected HLS media playlist for {context}"
+        ))),
+    }
 }
 
 fn parse_playlist(bytes: &[u8]) -> Result<Playlist, MediaError> {
@@ -458,12 +662,41 @@ fn audio_selection(master: &MasterPlaylist) -> Option<(&str, Option<&Alternative
         })
 }
 
+/// Finds a variant matching an explicit selector or persisted variant URI.
+///
+/// Exact raw/resolved matches win. After a token refresh the same variant keeps
+/// its path and host while query parameters change, so a unique path match
+/// (ignoring query and fragment) is accepted instead.
+fn find_variant<'a>(
+    base_url: &Url,
+    variants: &[&'a VariantStream],
+    target: &str,
+) -> Option<&'a VariantStream> {
+    if let Some(variant) = variants.iter().copied().find(|variant| {
+        variant.uri == target
+            || base_url
+                .join(&variant.uri)
+                .is_ok_and(|resolved| resolved.as_str() == target)
+    }) {
+        return Some(variant);
+    }
+    let target_url = Url::parse(target).ok()?;
+    let mut matches = variants.iter().copied().filter(|variant| {
+        base_url.join(&variant.uri).is_ok_and(|resolved| {
+            resolved.path() == target_url.path() && resolved.host_str() == target_url.host_str()
+        })
+    });
+    let matched = matches.next()?;
+    // Ambiguous path-only matches (for example several variants differing only
+    // in their query string) fall back to the preset instead of guessing.
+    matches.next().is_none().then_some(matched)
+}
+
 fn select_master_streams(
     base_url: &Url,
     master: &m3u8_rs::MasterPlaylist,
     preset: &FormatPreset,
     explicit_variant_uri: Option<&str>,
-    ffmpeg_available: bool,
 ) -> Result<(Url, Option<Url>), MediaError> {
     if matches!(preset, FormatPreset::AudioOnly { .. })
         && let Some((uri, _)) = audio_selection(master)
@@ -474,32 +707,13 @@ fn select_master_streams(
     let variants = video_variants(master);
 
     if let Some(target) = explicit_variant_uri
-        && let Some(variant) = variants.iter().find(|v| {
-            v.uri == target
-                || base_url
-                    .join(&v.uri)
-                    .is_ok_and(|resolved| resolved.as_str() == target)
-        })
+        && let Some(variant) = find_variant(base_url, &variants, target)
     {
         return resolve_variant_pair(base_url, master, variant);
     }
 
     let chosen = match preset {
-        FormatPreset::Best => {
-            if ffmpeg_available {
-                variants.first().copied()
-            } else {
-                variants
-                    .iter()
-                    .find(|v| {
-                        v.audio
-                            .as_deref()
-                            .is_none_or(|g| find_audio_uri(&master.alternatives, g).is_none())
-                    })
-                    .or_else(|| variants.first())
-                    .copied()
-            }
-        }
+        FormatPreset::Best => variants.first().copied(),
         FormatPreset::MaxHeight(max_h) => {
             let cap = *max_h as u64;
             let selected = variants
@@ -514,21 +728,47 @@ fn select_master_streams(
             }
             selected
         }
-        FormatPreset::FormatId(id) => variants
-            .iter()
-            .find(|v| {
-                v.uri == *id
-                    || base_url
-                        .join(&v.uri)
-                        .is_ok_and(|resolved| resolved.as_str() == id)
-            })
-            .or_else(|| variants.first())
-            .copied(),
-        FormatPreset::AudioOnly { .. } => variants.last().copied(),
+        FormatPreset::FormatId(id) => {
+            find_variant(base_url, &variants, id).or_else(|| variants.first().copied())
+        }
+        FormatPreset::AudioOnly { .. } => None,
     }
     .ok_or(MediaError::NoSuitableFormat)?;
 
     resolve_variant_pair(base_url, master, chosen)
+}
+
+fn select_muxed_fallback(
+    base_url: &Url,
+    master: &m3u8_rs::MasterPlaylist,
+    preset: &FormatPreset,
+    explicit_variant_uri: Option<&str>,
+) -> Option<Url> {
+    let muxed: Vec<&VariantStream> = video_variants(master)
+        .into_iter()
+        .filter(|variant| variant_audio_raw(master, variant).is_none())
+        .collect();
+    if muxed.is_empty() {
+        return None;
+    }
+    if let Some(target) = explicit_variant_uri
+        && let Some(variant) = find_variant(base_url, &muxed, target)
+    {
+        return join_url(base_url, &variant.uri).ok();
+    }
+    let chosen = match preset {
+        FormatPreset::Best | FormatPreset::AudioOnly { .. } => muxed[0],
+        FormatPreset::MaxHeight(max_h) => {
+            let cap = *max_h as u64;
+            muxed
+                .iter()
+                .copied()
+                .find(|variant| variant.resolution.is_some_and(|r| r.height <= cap))
+                .unwrap_or_else(|| muxed.last().copied().unwrap_or(muxed[0]))
+        }
+        FormatPreset::FormatId(id) => find_variant(base_url, &muxed, id).unwrap_or(muxed[0]),
+    };
+    join_url(base_url, &chosen.uri).ok()
 }
 
 fn resolve_variant_pair(
@@ -690,16 +930,144 @@ audio.m3u8
             panic!("expected HLS master")
         };
         let (capped, _) =
-            select_master_streams(&url, &master, &FormatPreset::MaxHeight(360), None, false)?;
+            select_master_streams(&url, &master, &FormatPreset::MaxHeight(360), None)?;
         assert_eq!(capped.path(), "/small.m3u8");
-        let (audio, _) = select_master_streams(
-            &url,
-            &master,
-            &FormatPreset::AudioOnly { mp3: false },
-            None,
-            false,
-        )?;
+        let (audio, _) =
+            select_master_streams(&url, &master, &FormatPreset::AudioOnly { mp3: false }, None)?;
         assert_eq!(audio.path(), "/audio.m3u8");
+        Ok(())
+    }
+
+    #[test]
+    fn refreshed_variant_token_matches_by_path_for_variant_uri_and_format_id()
+    -> Result<(), MediaError> {
+        let base = Url::parse("https://cdn.example/master.m3u8?token=NEW")
+            .map_err(|error| MediaError::ManifestParse(error.to_string()))?;
+        let Playlist::MasterPlaylist(master) = parse_playlist(
+            br#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Italian",DEFAULT=YES,URI="audio.m3u8?token=NEW"
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO="audio"
+video/1080.m3u8?token=NEW
+#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720,AUDIO="audio"
+video/720.m3u8?token=NEW
+"#,
+        )?
+        else {
+            panic!("expected HLS master")
+        };
+        let old_720 = "https://cdn.example/video/720.m3u8?token=OLD";
+        let (video, audio) =
+            select_master_streams(&base, &master, &FormatPreset::Best, Some(old_720))?;
+        assert_eq!(
+            video.as_str(),
+            "https://cdn.example/video/720.m3u8?token=NEW"
+        );
+        assert_eq!(
+            audio.map(|url| url.to_string()),
+            Some("https://cdn.example/audio.m3u8?token=NEW".to_owned())
+        );
+
+        let (video, audio) = select_master_streams(
+            &base,
+            &master,
+            &FormatPreset::FormatId(old_720.to_owned()),
+            None,
+        )?;
+        assert_eq!(
+            video.as_str(),
+            "https://cdn.example/video/720.m3u8?token=NEW"
+        );
+        assert!(audio.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn muxed_fallback_matches_refreshed_token_and_does_not_guess_ambiguous_paths()
+    -> Result<(), MediaError> {
+        let base = Url::parse("https://cdn.example/master.m3u8?token=NEW")
+            .map_err(|error| MediaError::ManifestParse(error.to_string()))?;
+        let Playlist::MasterPlaylist(master) = parse_playlist(
+            br#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+mux/1080.m3u8?token=NEW
+#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720
+mux/720.m3u8?token=NEW
+"#,
+        )?
+        else {
+            panic!("expected HLS master")
+        };
+        let old_720 = "https://cdn.example/mux/720.m3u8?token=OLD";
+        let selected = select_muxed_fallback(
+            &base,
+            &master,
+            &FormatPreset::MaxHeight(1080),
+            Some(old_720),
+        )
+        .ok_or(MediaError::NoSuitableFormat)?;
+        assert_eq!(
+            selected.as_str(),
+            "https://cdn.example/mux/720.m3u8?token=NEW"
+        );
+
+        let selected = select_muxed_fallback(
+            &base,
+            &master,
+            &FormatPreset::FormatId(old_720.to_owned()),
+            None,
+        )
+        .ok_or(MediaError::NoSuitableFormat)?;
+        assert_eq!(
+            selected.as_str(),
+            "https://cdn.example/mux/720.m3u8?token=NEW"
+        );
+
+        let Playlist::MasterPlaylist(ambiguous) = parse_playlist(
+            br#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080
+same/video.m3u8?quality=a
+#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720
+same/video.m3u8?quality=b
+"#,
+        )?
+        else {
+            panic!("expected HLS master")
+        };
+        let selected = select_muxed_fallback(
+            &base,
+            &ambiguous,
+            &FormatPreset::MaxHeight(720),
+            Some("https://cdn.example/same/video.m3u8?quality=old"),
+        )
+        .ok_or(MediaError::NoSuitableFormat)?;
+        assert_eq!(
+            selected.as_str(),
+            "https://cdn.example/same/video.m3u8?quality=b"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tolerates_forced_attribute_on_audio_renditions() -> Result<(), MediaError> {
+        let Playlist::MasterPlaylist(master) = parse_playlist(
+            br#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Italian",DEFAULT=YES,AUTOSELECT=YES,FORCED=NO,LANGUAGE="ita",URI="https://vixcloud.cc/playlist/1?type=audio&rendition=ita"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English [CC]",DEFAULT=NO,FORCED=NO,LANGUAGE="eng",URI="https://vixcloud.cc/playlist/1?type=subtitle&rendition=eng"
+#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,AUDIO="audio",SUBTITLES="subs"
+https://vixcloud.cc/playlist/1?type=video&rendition=720p
+"#,
+        )?
+        else {
+            panic!("expected HLS master")
+        };
+        let (uri, rendition) = audio_selection(&master).ok_or(MediaError::NoSuitableFormat)?;
+        assert!(uri.contains("type=audio"));
+        assert_eq!(rendition.map(|audio| audio.name.as_str()), Some("Italian"));
+        let variant = video_variants(&master)
+            .first()
+            .copied()
+            .ok_or(MediaError::NoSuitableFormat)?;
+        assert!(variant_audio_raw(&master, variant).is_some_and(|uri| uri.contains("type=audio")));
         Ok(())
     }
 

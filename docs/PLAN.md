@@ -294,8 +294,11 @@ Inspired by JDownloader (host/decrypter plugins, LinkGrabber).
   - **StreamingCommunity** (path-based watch-page match with no hard-coded domains; resolves the watch →
     iframe → embed → master HLS chain using the site-provided `scws_url`; Referer-aware embed fetch;
     whole-chain retry from the watch page on 403/410 to renew short-lived embed tokens; automatic reroute
-    to the media (HLS) pipeline via the `Resolution.manifest` hint, ADR-0016; series-aware `SxxEyy`
-    filenames);
+    to the media (HLS) pipeline via the `Resolution.manifest` hint, ADR-0016; resolver-backed inspect
+    and quality selection across CLI/GUI/engine preserving the chosen variant across token rotation;
+    top-level or nested string/numeric `expires`; series-aware `SxxEyy` filenames; separate-audio
+    tracks merged natively to MPEG-TS when ffmpeg is absent, with muxed fallback or clear
+    `FfmpegRequired` error instead of video-only output);
   - generic "index page" crawler (extracts all supported hoster links from a page and groups them into a **Package**).
 - [x] **M5.5 LinkGrabber with explainable scoring** (requirement R7). Page analysis (HTML via `scraper`, inline
       scripts via regex, JSON-LD/OpenGraph, `<video>/<source>`, player iframes, known hoster URLs,
@@ -371,9 +374,13 @@ in the legacy scripts).
 
 ## M7 — Media: Native HLS/DASH + Optional yt-dlp Sidecar (crate `ruscello-media`)
 
-- [x] **M7.1** HLS (`m3u8-rs`): master playlist parsing → quality selection, parallel segment downloads via our
-      engine, AES-128 decryption support, segment-level resume, `.ts` concatenation.
-- [x] **M7.2** Basic DASH (MPD): segment template/list, separate video + audio track downloading.
+- [x] **M7.1** HLS (`m3u8-rs`): master playlist parsing → quality selection (inspection filters
+      unplayable variants and probes native TS mergeability), parallel segment downloads via our
+      engine, AES-128 decryption support, segment-level resume, `.ts` concatenation; native PAT/PMT
+      rewrite and PES interleaving for separate MPEG-TS audio+video tracks when ffmpeg is absent.
+- [x] **M7.2** Basic DASH (MPD): segment template/list, separate video + audio track downloading;
+      split streams without ffmpeg fail clearly with `FfmpegRequired` or fall back to a non-split
+      representation rather than writing video-only output.
 - [x] **M7.3** Sidecar manager: download official `yt-dlp` releases from GitHub (with SHA-256 verification),
       periodic auto-update, and static `ffmpeg` builds — **only with explicit user consent** in Settings;
       custom binary paths also supported.
@@ -381,7 +388,10 @@ in the legacy scripts).
       ("Best", "1080p", "Audio Only MP3"…); download via our native engine whenever direct format URLs + headers
       allow, falling back to `yt-dlp` execution with progress parsing (`--progress-template`, `--newline`).
       Pass domain cookies via temporary Netscape cookie file (`--cookies`).
-- [x] **M7.5** Audio + video merge/remux via `ffmpeg` sidecar when available; otherwise default to progressive formats.
+- [x] **M7.5** Audio + video merge/remux via `ffmpeg` sidecar when available (`.mp4`); when ffmpeg is
+      absent, native MPEG-TS remux for separate TS tracks with a localized warning, muxed-variant
+      fallback where available, or `FfmpegRequired` failure — never silent video-only output; ffmpeg
+      is discovered from custom path, managed sidecar, or system `PATH` (Windows `PATHEXT` aware).
 - [x] **M7.6** Playlists/channels → grouped into a selectable **Package**.
 
 ### Definition of Done — M7

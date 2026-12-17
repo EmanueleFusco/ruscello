@@ -21,10 +21,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AutomationSettings, CategorySettings, Clock, DiskPolicy, DownloadProgress, FtpCredentials,
-    HttpError, MediaEngine, MediaError, MediaInspection, MediaRequest, PostProcessStage,
-    PowerController, QueueCompletionAction, ScheduleDecision, SidecarBinaryStatus,
-    SidecarEndpoints, SidecarKind, SidecarSettings, SidecarsStatus, SleepInhibitor, StartupError,
-    categories::CategoryBook, media_bridge, recover_queue, scheduler::Scheduler,
+    HttpError, MediaEngine, MediaError, MediaInspection, MediaRequest, MediaWarning,
+    PostProcessStage, PowerController, QueueCompletionAction, ScheduleDecision,
+    SidecarBinaryStatus, SidecarEndpoints, SidecarKind, SidecarSettings, SidecarsStatus,
+    SleepInhibitor, StartupError, categories::CategoryBook, media_bridge, recover_queue,
+    scheduler::Scheduler,
 };
 
 pub(super) const LIMITS_KEY: &str = "scheduler_limits";
@@ -285,6 +286,7 @@ pub enum EngineLog {
     SchedulePausedQueue,
     ScheduleResumedQueue,
     CompletionActionFailed,
+    MediaWarning(MediaWarning),
 }
 
 #[derive(Debug, Clone)]
@@ -774,6 +776,51 @@ impl EngineHandle {
         Ok(media
             .inspect(url, &headers, &sidecars, cancellation)
             .await?)
+    }
+
+    /// Resolves a hoster/watch URL to an adaptive manifest and inspects it.
+    ///
+    /// Returns `Ok(None)` when the resolver does not expose a media manifest for
+    /// the URL (plain direct links, file hosters, or yt-dlp pages), so callers
+    /// can keep their regular preview path.
+    pub async fn inspect_media_link(
+        &self,
+        url: &crate::Url,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<MediaInspection>, EngineError> {
+        if !self.resolver.resolves_media_manifest(url).await? {
+            return Ok(None);
+        }
+        let Some(resolution) = self.resolver.resolve(url, cancellation).await? else {
+            return Ok(None);
+        };
+        let Some(manifest) = resolution.manifest else {
+            return Ok(None);
+        };
+        let (media, sidecars) = self.request(Command::MediaContext).await?;
+        let kind = match manifest {
+            crate::ManifestKind::Hls => crate::MediaKind::Hls,
+        };
+        let mut headers = resolution.headers.clone();
+        let session_headers = self.resolver.session_headers(&resolution.url);
+        for (name, value) in &session_headers {
+            if !headers.contains_key(name) {
+                headers.insert(name.clone(), value.clone());
+            }
+        }
+        let mut inspection = media
+            .inspect_with_kind(
+                &resolution.url,
+                Some(kind),
+                resolution.filename.as_deref(),
+                &headers,
+                &sidecars,
+                cancellation,
+            )
+            .await?;
+        inspection.source_url = url.as_str().to_owned();
+        inspection.resolved_url = Some(resolution.url.as_str().to_owned());
+        Ok(Some(inspection))
     }
 
     /// Returns current sidecar availability, consent, versions, and binary paths.

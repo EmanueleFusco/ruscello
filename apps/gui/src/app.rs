@@ -1091,7 +1091,12 @@ impl App {
             Message::Event(EngineEvent::Log {
                 id: Some(id),
                 message,
-            }) => self.queue.log(id, message),
+            }) => {
+                if matches!(message, EngineLog::MediaWarning(_)) {
+                    self.banner = Some(view::log_key(message));
+                }
+                self.queue.log(id, message)
+            }
             Message::Event(EngineEvent::Log { id: None, message }) => {
                 self.banner = Some(view::log_key(message))
             }
@@ -1819,7 +1824,10 @@ impl App {
                         }) {
                             return (url, add::Probe::Verification);
                         }
-                        (url, add::probe_result(result))
+                        let probe = add::probe_result(result);
+                        let probe =
+                            add::refine_media_probe(engine, url.clone(), cancellation, probe).await;
+                        (url, probe)
                     },
                     |(url, result)| Message::Probe(url, result),
                 );
