@@ -5,6 +5,7 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 
 !define PRODUCT_NAME "Ruscello Download Manager"
+!define MANAGED_SIDECARS "$LOCALAPPDATA\Ruscello\data\sidecars"
 Name "${PRODUCT_NAME}"
 OutFile "${OUT}"
 InstallDir "$LOCALAPPDATA\Programs\Ruscello"
@@ -56,6 +57,35 @@ Section "${PRODUCT_NAME}"
   SetShellVarContext current
   SetOutPath "$INSTDIR"
 
+  ; Remove staging files and stale backups from interrupted or earlier runs.
+  ; Leftover .exe.old files must not block a new installation or update.
+  Delete "$INSTDIR\ruscello.exe.new"
+  Delete "$INSTDIR\ruscello-webview.exe.new"
+
+  StrCpy $0 0
+cleanDesktopBackup:
+    ClearErrors
+    Delete "$INSTDIR\ruscello.exe.old"
+    IfFileExists "$INSTDIR\ruscello.exe.old" 0 cleanHelperBackup
+    IntOp $0 $0 + 1
+    IntCmp $0 120 failed retryDesktopBackup failed
+retryDesktopBackup:
+    Sleep 250
+    Goto cleanDesktopBackup
+
+cleanHelperBackup:
+    StrCpy $0 0
+cleanHelperBackupLoop:
+    ClearErrors
+    Delete "$INSTDIR\ruscello-webview.exe.old"
+    IfFileExists "$INSTDIR\ruscello-webview.exe.old" 0 stageFiles
+    IntOp $0 $0 + 1
+    IntCmp $0 120 failed retryHelperBackup failed
+retryHelperBackup:
+    Sleep 250
+    Goto cleanHelperBackupLoop
+
+stageFiles:
   ; Stage both files on the destination volume before changing the installation.
   SetOverwrite try
   ClearErrors
@@ -64,33 +94,65 @@ Section "${PRODUCT_NAME}"
   File /oname=ruscello-webview.exe.new "${BIN}\ruscello-webview.exe"
   IfErrors failed
 
-  IfFileExists "$INSTDIR\ruscello.exe.old" failed
-  IfFileExists "$INSTDIR\ruscello-webview.exe.old" failed
   StrCpy $0 0
-  IfFileExists "$INSTDIR\ruscello.exe" waitDesktop moveHelper
+  IfFileExists "$INSTDIR\ruscello.exe" 0 moveHelper
 waitDesktop:
   ClearErrors
   Rename "$INSTDIR\ruscello.exe" "$INSTDIR\ruscello.exe.old"
   IfErrors 0 moveHelper
   IntOp $0 $0 + 1
-  IntCmp $0 120 failed 0 failed
+  IntCmp $0 120 failed retryDesktopRename failed
+retryDesktopRename:
   Sleep 250
   Goto waitDesktop
 
 moveHelper:
+  StrCpy $0 0
   IfFileExists "$INSTDIR\ruscello-webview.exe" 0 replace
+waitHelper:
   ClearErrors
   Rename "$INSTDIR\ruscello-webview.exe" "$INSTDIR\ruscello-webview.exe.old"
-  IfErrors restoreDesktop
+  IfErrors 0 replace
+  IntOp $0 $0 + 1
+  IntCmp $0 120 restoreDesktop retryHelperRename restoreDesktop
+retryHelperRename:
+  Sleep 250
+  Goto waitHelper
+
 replace:
   ClearErrors
   Rename "$INSTDIR\ruscello-webview.exe.new" "$INSTDIR\ruscello-webview.exe"
   IfErrors restoreHelper
   Rename "$INSTDIR\ruscello.exe.new" "$INSTDIR\ruscello.exe"
   IfErrors restoreHelper
-  Delete "$INSTDIR\ruscello.exe.old"
-  Delete "$INSTDIR\ruscello-webview.exe.old"
 
+  ; Best-effort backup cleanup. An old process can keep a backup locked for a
+  ; moment; the replacement is already installed, so do not fail the setup.
+  ; The next installer or uninstaller removes any remaining backup.
+  StrCpy $0 0
+cleanupDesktopOld:
+  ClearErrors
+  Delete "$INSTDIR\ruscello.exe.old"
+  IfFileExists "$INSTDIR\ruscello.exe.old" 0 cleanupHelperOld
+  IntOp $0 $0 + 1
+  IntCmp $0 20 cleanupHelperOld retryCleanupDesktopOld cleanupHelperOld
+retryCleanupDesktopOld:
+  Sleep 250
+  Goto cleanupDesktopOld
+
+cleanupHelperOld:
+  StrCpy $0 0
+cleanupHelperOldLoop:
+  ClearErrors
+  Delete "$INSTDIR\ruscello-webview.exe.old"
+  IfFileExists "$INSTDIR\ruscello-webview.exe.old" 0 installComplete
+  IntOp $0 $0 + 1
+  IntCmp $0 20 installComplete retryCleanupHelperOld installComplete
+retryCleanupHelperOld:
+  Sleep 250
+  Goto cleanupHelperOldLoop
+
+installComplete:
   File "..\..\LICENSE"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Ruscello" "InstallDir" "$INSTDIR"
@@ -106,8 +168,8 @@ replace:
   Goto done
 
 restoreHelper:
-  IfFileExists "$INSTDIR\ruscello-webview.exe.old" 0 restoreDesktop
   Delete "$INSTDIR\ruscello-webview.exe"
+  IfFileExists "$INSTDIR\ruscello-webview.exe.old" 0 restoreDesktop
   Rename "$INSTDIR\ruscello-webview.exe.old" "$INSTDIR\ruscello-webview.exe"
 restoreDesktop:
   IfFileExists "$INSTDIR\ruscello.exe.old" 0 failed
@@ -128,11 +190,25 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   Delete "$INSTDIR\ruscello.exe"
+  Delete "$INSTDIR\ruscello.exe.old"
+  Delete "$INSTDIR\ruscello.exe.new"
   Delete "$INSTDIR\ruscello-webview.exe"
+  Delete "$INSTDIR\ruscello-webview.exe.old"
+  Delete "$INSTDIR\ruscello-webview.exe.new"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ruscello"
   DeleteRegKey HKCU "Software\Ruscello"
+
+  ; Remove only sidecar binaries downloaded and managed by Ruscello.
+  ; The download queue/history/settings database and custom-path or
+  ; system-PATH sidecars live elsewhere and are intentionally preserved.
+  Delete "${MANAGED_SIDECARS}\bin\yt-dlp.exe"
+  Delete "${MANAGED_SIDECARS}\bin\ffmpeg.exe"
+  Delete "${MANAGED_SIDECARS}\state.json"
+  RMDir "${MANAGED_SIDECARS}\bin"
+  RMDir "${MANAGED_SIDECARS}"
+
   RMDir "$INSTDIR"
 SectionEnd

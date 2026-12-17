@@ -13,7 +13,9 @@ prerelease suffix. Build on the target OS and architecture.
   version) for building from the tagged source archive with `makepkg -si`.
 - On Windows (`x86_64` and `aarch64`), pass absolute `/DBIN=`, `/DOUT=` and `/DVERSION=` values to
   `makensis packaging/windows/ruscello.nsi` as shown in the workflow. The installer is per user
-  and both binaries live in the same directory.
+  and both binaries live in the same directory. Installers and uninstallers clean stale staging/backup
+  files; uninstall removes only app-managed sidecars under `%LOCALAPPDATA%\Ruscello\data\sidecars`
+  while preserving the download database and custom/system-PATH tools.
 - On macOS, run `bash packaging/macos/package.sh v1.0.0` on Apple Silicon and Intel. The resulting disk image
   contains an ad hoc signed application bundle.
 

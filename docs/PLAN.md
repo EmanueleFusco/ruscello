@@ -455,6 +455,8 @@ optional live tests behind feature flag.
 - [x] **M10.4** Packaging: Windows (per-user NSIS installer, optional code signing),
       Linux (AppImage + `.deb` + optional Flatpak), macOS (`.dmg`). Automated GitHub Releases on `v*` tags.
       Draft creation requires Hardening to pass on the tagged commit.
+  - [x] Windows installer/uninstaller tolerance for stale `.exe.old`/`.new` artifacts and uninstall cleanup
+        limited to app-managed sidecars while preserving the queue database and custom/system sidecars.
 - [x] **M10.5** **In-app GitHub Release auto-updater** (modeled after `EmanueleFusco/Scaricatore-di-Porto-rust`, requirement R18):
   - Check GitHub Releases (`api.github.com/repos/EmanueleFusco/ruscello/releases/latest` or release manifest JSON) automatically on startup (configurable toggle, enabled by default) and on demand via *Settings → About / Updates*;
   - Compare `semver` against current build version and return `UpdateCheck { available, current_version, version, notes, date }`;

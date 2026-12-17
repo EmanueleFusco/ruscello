@@ -148,6 +148,8 @@ jobs:
           $binaries = 'ruscello.exe','ruscello-webview.exe'
           foreach ($file in $binaries) {
             Set-Content -NoNewline "$install\$file" 'Previous installation fixture'
+            Set-Content -NoNewline "$install\$file.old" 'Stale backup fixture'
+            Set-Content -NoNewline "$install\$file.new" 'Stale staging fixture'
           }
           $quitting = Start-Process -FilePath "$env:SystemRoot\System32\ping.exe" -ArgumentList "-n 8 127.0.0.1" -WindowStyle Hidden -PassThru
           $update = Start-Process -FilePath $output -ArgumentList "/S /UPDATE /WAITPID=$($quitting.Id) /D=$install" -PassThru
@@ -163,13 +165,61 @@ jobs:
                 throw "Upgrade did not replace $file"
               }
               if (Test-Path "$install\$file.old") { throw "Unexpected backup for $file" }
+              if (Test-Path "$install\$file.new") { throw "Unexpected staging file for $file" }
             }
           } finally {
             if (!$quitting.HasExited) { $quitting.Kill() }
             Get-Process -Name ruscello -ErrorAction SilentlyContinue |
               Where-Object { $_.Path -eq "$install\ruscello.exe" } |
-              Stop-Process -ErrorAction SilentlyContinue
+              Stop-Process -Force -ErrorAction SilentlyContinue
           }
+          foreach ($attempt in 1..40) {
+            $running = Get-Process -Name ruscello -ErrorAction SilentlyContinue |
+              Where-Object { $_.Path -eq "$install\ruscello.exe" }
+            if (!$running) { break }
+            $running | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 250
+          }
+          $running = Get-Process -Name ruscello -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -eq "$install\ruscello.exe" }
+          if ($running) { throw "Could not stop the relaunched application before uninstall" }
+
+          $dataRoot = Join-Path $env:LOCALAPPDATA 'Ruscello\data'
+          $sidecarRoot = Join-Path $dataRoot 'sidecars'
+          $sidecarBin = Join-Path $sidecarRoot 'bin'
+          New-Item -ItemType Directory -Force $sidecarBin | Out-Null
+          foreach ($file in 'yt-dlp.exe','ffmpeg.exe') {
+            Set-Content -NoNewline (Join-Path $sidecarBin $file) 'Managed sidecar fixture'
+          }
+          Set-Content -NoNewline (Join-Path $sidecarRoot 'state.json') '{"ytdlp_version":"fixture"}'
+          $database = Join-Path $dataRoot 'ruscello.db'
+          Set-Content -NoNewline $database 'Queue and history fixture'
+          $customSidecar = Join-Path $env:RUNNER_TEMP 'ruscello-custom-ffmpeg.exe'
+          Set-Content -NoNewline $customSidecar 'Custom sidecar fixture'
+          Set-Content -NoNewline "$install\ruscello.exe.old" 'Stale backup fixture'
+
+          $uninstall = Start-Process -FilePath "$install\Uninstall.exe" -ArgumentList "/S" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) {
+            throw "Silent uninstall exited with code $($uninstall.ExitCode)"
+          }
+          foreach ($attempt in 1..60) {
+            if (!(Test-Path $install)) { break }
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path $install) { throw "Uninstall left files in the installation directory" }
+          if (Test-Path $uninstallKey) { throw "Uninstall left the uninstall registration" }
+          foreach ($file in 'yt-dlp.exe','ffmpeg.exe') {
+            if (Test-Path (Join-Path $sidecarBin $file)) { throw "Uninstall left managed sidecar $file" }
+          }
+          if (Test-Path (Join-Path $sidecarRoot 'state.json')) {
+            throw "Uninstall left managed sidecar state"
+          }
+          if (!(Test-Path $database)) { throw "Uninstall removed the download queue database" }
+          if ((Get-Content -Raw $database) -ne 'Queue and history fixture') {
+            throw "Uninstall modified the download queue database"
+          }
+          if (!(Test-Path $customSidecar)) { throw "Uninstall removed a custom sidecar" }
+          Remove-Item -Force $customSidecar
       - name: macOS disk image
         if: runner.os == 'macOS'
         shell: bash
