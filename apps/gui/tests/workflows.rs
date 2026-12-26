@@ -2782,3 +2782,123 @@ async fn mouse_checkboxes_and_drag_select_multiple_downloads_across_packages() -
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn season_dialog_selects_episodes_and_builds_independent_hls_requests() -> anyhow::Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let server = TestServer::start().await?;
+    let payload = serde_json::json!({
+        "props": {
+            "title": { "name": "GUI Show" },
+            "loadedSeason": {
+                "number": 2,
+                "episodes": [
+                    { "id": 501, "number": 1, "name": "Pilot", "duration": 10 },
+                    { "id": 502, "number": 2, "name": "Second", "duration": 11 }
+                ]
+            }
+        }
+    });
+    let mut escaped = String::new();
+    for ch in payload.to_string().chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '"' => escaped.push_str("&quot;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    let body = format!("<html><body><div data-page=\"{escaped}\"></div></body></html>");
+    let season = server.route("/it/titles/123-gui-show/season-2/", move |_| {
+        Reply::html(body.clone())
+    });
+    let engine = EngineHandle::start(EngineOptions::new(
+        temp.path().join("queue.db"),
+        temp.path().join("downloads"),
+    ))
+    .await?;
+    let mut app = app(&temp)?;
+    app.preferences.check_updates = false;
+    apply(&mut app, Message::Started(Some(engine.clone()))).await;
+    apply(&mut app, Message::Incoming(vec![season.clone()])).await;
+    let url = ruscello_engine::Url::parse(&season)?;
+
+    {
+        let dialog = app
+            .add
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing Add dialog"))?;
+        assert!(matches!(
+            dialog.previews.get(&url),
+            Some(crate::add::Probe::Season(_))
+        ));
+        assert!(dialog.can_submit());
+        let groups = dialog.requests("Batch".to_owned());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0.as_deref(), Some("GUI Show"));
+        let requests = &groups[0].1;
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| matches!(&request.source, Source::Hoster { .. }))
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.filename_hint.as_deref())
+                .collect::<Vec<_>>(),
+            vec![
+                Some("GUI Show S02E01 Pilot"),
+                Some("GUI Show S02E02 Second")
+            ]
+        );
+        assert!(requests.iter().all(|request| {
+            request.output_filename == request.filename_hint
+                && request.media.as_ref().is_some_and(|media| {
+                    media.kind == ruscello_engine::MediaKind::Hls
+                        && media.format_selector.as_deref() == Some("best")
+                })
+        }));
+    }
+    assert!(simulator(&app).find("Select none").is_ok());
+
+    let none = click(&app, "Select none")?;
+    apply(&mut app, none).await;
+    {
+        let dialog = app
+            .add
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing dialog"))?;
+        assert!(!dialog.can_submit());
+        assert!(dialog.requests("Batch".to_owned()).is_empty());
+    }
+    let all = click(&app, "Select all")?;
+    apply(&mut app, all).await;
+    apply(
+        &mut app,
+        Message::ToggleSeasonEpisode(url.clone(), "502".to_owned()),
+    )
+    .await;
+    {
+        let dialog = app
+            .add
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing dialog"))?;
+        assert!(dialog.can_submit());
+        let groups = dialog.requests("Batch".to_owned());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 1);
+        assert_eq!(
+            groups[0].1[0].filename_hint.as_deref(),
+            Some("GUI Show S02E01 Pilot")
+        );
+    }
+
+    apply(&mut app, Message::Locale(Locale::Italian)).await;
+    assert!(simulator(&app).find("Episodi della stagione").is_ok());
+    engine.shutdown().await?;
+    Ok(())
+}

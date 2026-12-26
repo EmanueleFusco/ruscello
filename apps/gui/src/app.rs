@@ -342,6 +342,8 @@ pub(crate) enum Message {
     SelectMediaFormat(Url, String),
     TogglePlaylistItem(Url, usize),
     ToggleAllPlaylistItems(Url, bool),
+    ToggleSeasonEpisode(Url, String),
+    ToggleAllSeasonEpisodes(Url, bool),
     SubmitAdd,
     Added(bool),
     Modifiers(keyboard::Modifiers),
@@ -1796,6 +1798,28 @@ impl App {
                 self.probe_tokens.insert(url.clone(), cancellation.clone());
                 self.in_flight += 1;
                 let locale = self.browser_locale();
+                if engine.is_season_url(&url) {
+                    return Task::perform(
+                        async move {
+                            let result = if verify {
+                                engine.verify_link(&url, locale, &cancellation).await
+                            } else {
+                                Ok(())
+                            };
+                            let result = match result {
+                                Ok(()) => engine.inspect_season(&url, &cancellation).await,
+                                Err(error) => Err(error),
+                            };
+                            let preview = match result {
+                                Ok(Some(season)) => add::Probe::Season(Box::new(season)),
+                                Ok(None) => add::Probe::SeasonUnavailable,
+                                Err(error) => add::season_inspection_error(error),
+                            };
+                            (url, preview)
+                        },
+                        |(url, preview)| Message::Probe(url, preview),
+                    );
+                }
                 return Task::perform(
                     async move {
                         let result = if verify {
@@ -1949,6 +1973,16 @@ impl App {
             Message::ToggleAllPlaylistItems(url, select_all) => {
                 if let Some(dialog) = &mut self.add {
                     dialog.toggle_all_playlist_items(&url, select_all);
+                }
+            }
+            Message::ToggleSeasonEpisode(url, id) => {
+                if let Some(dialog) = &mut self.add {
+                    dialog.toggle_season_episode(&url, &id);
+                }
+            }
+            Message::ToggleAllSeasonEpisodes(url, select_all) => {
+                if let Some(dialog) = &mut self.add {
+                    dialog.toggle_all_season_episodes(&url, select_all);
                 }
             }
             Message::SubmitAdd => {

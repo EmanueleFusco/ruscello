@@ -9,7 +9,7 @@ use ruscello_core::{CategoryId, Source, TorrentSource};
 use ruscello_engine::{
     AddDownload, Candidate, CandidateGroup, ContainerFile, EngineError, EngineHandle, ImportedLink,
     ImportedPackage, MediaError, MediaInspection, MediaKind, MediaRequest, PageAnalysis,
-    ResolveError, TorrentInspection, Url, is_dash_url, is_hls_url, is_manifest_url, links,
+    ResolveError, Season, TorrentInspection, Url, is_dash_url, is_hls_url, is_manifest_url, links,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -152,6 +152,9 @@ pub(crate) enum Probe {
     Media(Box<MediaInspection>),
     MediaMissingSidecar,
     MediaMissingFfmpeg,
+    Season(Box<Season>),
+    SeasonUnavailable,
+    SeasonVerification,
     Unavailable,
     Verification,
     AccountRequired,
@@ -166,6 +169,35 @@ fn inspection_error(error: EngineError) -> Probe {
         EngineError::Media(MediaError::SidecarMissing(_)) => Probe::MediaMissingSidecar,
         EngineError::Media(MediaError::FfmpegRequired) => Probe::MediaMissingFfmpeg,
         _ => Probe::Unavailable,
+    }
+}
+
+pub(crate) fn season_inspection_error(error: EngineError) -> Probe {
+    if matches!(
+        error,
+        EngineError::Resolver(ResolveError::VerificationRequired)
+    ) {
+        Probe::SeasonVerification
+    } else {
+        Probe::SeasonUnavailable
+    }
+}
+
+pub(crate) async fn inspect_season(
+    engine: EngineHandle,
+    url: Url,
+    cancellation: CancellationToken,
+) -> Probe {
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        engine.inspect_season(&url, &cancellation),
+    )
+    .await
+    {
+        Ok(Ok(Some(season))) => Probe::Season(Box::new(season)),
+        Ok(Ok(None)) => Probe::SeasonUnavailable,
+        Ok(Err(error)) => season_inspection_error(error),
+        Err(_) => Probe::SeasonUnavailable,
     }
 }
 
@@ -208,6 +240,9 @@ pub(crate) async fn probe(
     url: Url,
     cancellation: CancellationToken,
 ) -> Probe {
+    if engine.is_season_url(&url) {
+        return inspect_season(engine, url, cancellation).await;
+    }
     if is_manifest_url(&url) {
         return inspect_media(engine, url, cancellation).await;
     }
@@ -373,6 +408,7 @@ pub(crate) struct Dialog {
     pub(crate) torrent_files: HashMap<String, BTreeSet<usize>>,
     pub(crate) media_formats: HashMap<Url, String>,
     pub(crate) media_playlist_items: HashMap<Url, BTreeSet<usize>>,
+    pub(crate) season_episodes: HashMap<Url, BTreeSet<String>>,
     pub(crate) category: Option<CategoryId>,
     pub(crate) destination: Option<PathBuf>,
     pub(crate) paused: bool,
@@ -393,6 +429,11 @@ impl Dialog {
             Some(Probe::File(..) | Probe::Hoster(_) | Probe::Unavailable | Probe::Verification) => {
                 true
             }
+            Some(Probe::Season(info)) => self.season_episodes.get(url).is_some_and(|selected| {
+                info.episodes
+                    .iter()
+                    .any(|episode| selected.contains(&episode.id))
+            }),
             Some(Probe::Media(info)) => {
                 info.playlist_items.is_empty()
                     || self
@@ -426,7 +467,13 @@ impl Dialog {
         !self.submitting
             && self.valid_options()
             && !self.entries.iter().any(|input| match input {
-                Input::Http(url) => matches!(self.previews.get(url), None | Some(Probe::Pending)),
+                Input::Http(url) => match self.previews.get(url) {
+                    None | Some(Probe::Pending) => true,
+                    Some(
+                        Probe::Season(_) | Probe::SeasonUnavailable | Probe::SeasonVerification,
+                    ) => !self.is_ready(url),
+                    _ => false,
+                },
                 Input::Torrent(key) => {
                     !matches!(torrent_source(key), TorrentSource::Magnet(_))
                         && matches!(
@@ -467,6 +514,8 @@ impl Dialog {
         self.media_formats
             .retain(|url, _| self.previews.contains_key(url));
         self.media_playlist_items
+            .retain(|url, _| self.previews.contains_key(url));
+        self.season_episodes
             .retain(|url, _| self.previews.contains_key(url));
         self.torrent_previews
             .retain(|key, _| unique.contains(&Input::Torrent(key.clone())));
@@ -578,6 +627,18 @@ impl Dialog {
                     .entry(url.clone())
                     .or_insert_with(|| info.playlist_items.iter().map(|item| item.index).collect());
             }
+        } else if let Probe::Season(info) = &result {
+            if let Some(selected) = self.season_episodes.get_mut(&url) {
+                selected.retain(|id| info.episodes.iter().any(|episode| &episode.id == id));
+            } else {
+                self.season_episodes.insert(
+                    url.clone(),
+                    info.episodes
+                        .iter()
+                        .map(|episode| episode.id.clone())
+                        .collect(),
+                );
+            }
         }
         self.previews.insert(url, result);
     }
@@ -604,6 +665,41 @@ impl Dialog {
         let entry = self.media_playlist_items.entry(url.clone()).or_default();
         if select_all {
             *entry = info.playlist_items.iter().map(|item| item.index).collect();
+        } else {
+            entry.clear();
+        }
+    }
+
+    pub(crate) fn toggle_season_episode(&mut self, url: &Url, id: &str) {
+        let Some(Probe::Season(info)) = self.previews.get(url) else {
+            return;
+        };
+        if !info
+            .episodes
+            .iter()
+            .any(|episode| episode.id.as_str() == id)
+        {
+            return;
+        }
+        let Some(selected) = self.season_episodes.get_mut(url) else {
+            return;
+        };
+        if !selected.remove(id) {
+            selected.insert(id.to_owned());
+        }
+    }
+
+    pub(crate) fn toggle_all_season_episodes(&mut self, url: &Url, select_all: bool) {
+        let Some(Probe::Season(info)) = self.previews.get(url) else {
+            return;
+        };
+        let entry = self.season_episodes.entry(url.clone()).or_default();
+        if select_all {
+            *entry = info
+                .episodes
+                .iter()
+                .map(|episode| episode.id.clone())
+                .collect();
         } else {
             entry.clear();
         }
@@ -665,6 +761,44 @@ impl Dialog {
     pub(crate) fn requests(&self, batch_name: String) -> Vec<(Option<String>, Vec<AddDownload>)> {
         let mut seen = HashSet::new();
         let mut groups = Vec::new();
+        // Season requests take precedence over other representations of the
+        // same watch URL so a selected episode always keeps its Hoster/HLS
+        // metadata during deduplication.
+        for entry in &self.entries {
+            if let Input::Http(url) = entry
+                && let Some(Probe::Season(info)) = self.previews.get(url)
+                && seen.insert(url.clone())
+            {
+                let selected = self.season_episodes.get(url);
+                let requests = info
+                    .episodes
+                    .iter()
+                    .filter(|episode| selected.is_some_and(|set| set.contains(&episode.id)))
+                    .filter_map(|episode| {
+                        let watch_url = Url::parse(&episode.watch_url).ok()?;
+                        if !seen.insert(watch_url.clone()) {
+                            return None;
+                        }
+                        let mut request =
+                            self.link_request(&watch_url, Some(episode.filename.clone()), None)?;
+                        request.source = Source::Hoster {
+                            url: episode.watch_url.clone(),
+                        };
+                        request.output_filename = Some(episode.filename.clone());
+                        request.media = Some(MediaRequest {
+                            kind: MediaKind::Hls,
+                            format_selector: Some("best".to_owned()),
+                            title: Some(episode.name.clone()),
+                            ..MediaRequest::default()
+                        });
+                        Some(request)
+                    })
+                    .collect::<Vec<_>>();
+                if !requests.is_empty() {
+                    groups.push((Some(info.title.clone()), requests));
+                }
+            }
+        }
         for package in self.imported_packages() {
             let requests = package
                 .links
@@ -1056,6 +1190,126 @@ mod tests {
             &groups[0].1[1].source,
             Source::Ftp { url } if url == "ftps://mirror.example.test/backup.tar.gz"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn season_inspection_errors_have_distinct_states() {
+        assert!(matches!(
+            season_inspection_error(EngineError::Resolver(ResolveError::VerificationRequired)),
+            Probe::SeasonVerification
+        ));
+        assert!(matches!(
+            season_inspection_error(EngineError::Stopped),
+            Probe::SeasonUnavailable
+        ));
+    }
+
+    #[test]
+    fn season_requests_honor_subset_selection_and_deduplicate_entries() -> anyhow::Result<()> {
+        let season_url = Url::parse("https://example.test/it/titles/123-show/season-2/")?;
+        let first_watch = Url::parse("https://example.test/it/watch/123?e=1")?;
+        let second_watch = Url::parse("https://example.test/it/watch/123?e=2")?;
+        let season = Season {
+            title: "Show".to_owned(),
+            number: 2,
+            episodes: vec![
+                ruscello_engine::SeasonEpisode {
+                    id: "1".to_owned(),
+                    number: Some(1),
+                    name: "Pilot".to_owned(),
+                    duration_secs: Some(600),
+                    watch_url: first_watch.to_string(),
+                    filename: "Show S02E01 Pilot".to_owned(),
+                },
+                ruscello_engine::SeasonEpisode {
+                    id: "2".to_owned(),
+                    number: Some(2),
+                    name: "Second".to_owned(),
+                    duration_secs: Some(660),
+                    watch_url: second_watch.to_string(),
+                    filename: "Show S02E02 Second".to_owned(),
+                },
+            ],
+        };
+        let mut dialog = Dialog {
+            entries: vec![
+                Input::Http(season_url.clone()),
+                Input::Http(season_url.clone()),
+            ],
+            previews: HashMap::from([(season_url.clone(), Probe::Season(Box::new(season)))]),
+            season_episodes: HashMap::from([(
+                season_url.clone(),
+                BTreeSet::from(["1".to_owned()]),
+            )]),
+            ..Dialog::default()
+        };
+
+        assert!(dialog.can_submit());
+        let groups = dialog.requests("Batch".to_owned());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 1);
+        let request = &groups[0].1[0];
+        assert!(matches!(
+            &request.source,
+            Source::Hoster { url } if url == first_watch.as_str()
+        ));
+        assert_eq!(
+            request.output_filename.as_deref(),
+            Some("Show S02E01 Pilot")
+        );
+        assert!(request.media.as_ref().is_some_and(|media| {
+            media.kind == MediaKind::Hls && media.format_selector.as_deref() == Some("best")
+        }));
+
+        dialog.toggle_all_season_episodes(&season_url, false);
+        assert!(!dialog.can_submit());
+        assert!(dialog.requests("Batch".to_owned()).is_empty());
+
+        dialog.toggle_all_season_episodes(&season_url, true);
+        assert!(dialog.can_submit());
+        let groups = dialog.requests("Batch".to_owned());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 2);
+
+        // Unknown IDs cannot make an empty effective selection submittable.
+        dialog.toggle_season_episode(&season_url, "missing");
+        assert!(dialog.can_submit());
+        dialog
+            .season_episodes
+            .insert(season_url.clone(), BTreeSet::from(["missing".to_owned()]));
+        assert!(!dialog.can_submit());
+        assert!(dialog.requests("Batch".to_owned()).is_empty());
+        dialog.toggle_all_season_episodes(&season_url, true);
+
+        // A duplicate LinkGrabber candidate must not displace the selected
+        // episode's Hoster/HLS request during deduplication.
+        let page_url = Url::parse("https://example.test/page")?;
+        dialog.entries.push(Input::Http(page_url.clone()));
+        dialog.previews.insert(
+            page_url,
+            Probe::Web(
+                "Page".to_owned(),
+                vec![Candidate {
+                    url: first_watch.clone(),
+                    filename: "Duplicate".to_owned(),
+                    size: None,
+                    score: 1,
+                    group: CandidateGroup::Likely,
+                    reasons: Vec::new(),
+                }],
+            ),
+        );
+        dialog.selected_links.insert(first_watch.clone());
+        let groups = dialog.requests("Batch".to_owned());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1.len(), 2);
+        assert!(
+            groups[0]
+                .1
+                .iter()
+                .all(|request| matches!(&request.source, Source::Hoster { .. }))
+        );
         Ok(())
     }
 }

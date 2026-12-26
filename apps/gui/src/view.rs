@@ -8,8 +8,9 @@ use iced::{
 use ruscello_core::{Download, Source, Status, TorrentSource};
 use ruscello_engine::{
     CandidateGroup, EngineLog, FormatPreset, MediaInspection, MediaKind, MediaWarning,
-    PieceBucketState, PostProcessStage, ScoreReason, TorrentDetailsSnapshot, TorrentFilePriority,
-    TorrentPeerState, TorrentPeerTransport, TorrentPieceMap, TorrentTrackerStatus,
+    PieceBucketState, PostProcessStage, ScoreReason, Season, TorrentDetailsSnapshot,
+    TorrentFilePriority, TorrentPeerState, TorrentPeerTransport, TorrentPieceMap,
+    TorrentTrackerStatus,
 };
 
 use crate::{
@@ -1832,6 +1833,84 @@ fn media_preview_row<'a>(
     .into()
 }
 
+fn season_preview_row<'a>(
+    l: &'a Strings,
+    dialog: &'a crate::add::Dialog,
+    url: &'a ruscello_engine::Url,
+    info: &'a Season,
+) -> Element<'a, Message> {
+    let selected = dialog.season_episodes.get(url);
+    let selected_count = info
+        .episodes
+        .iter()
+        .filter(|episode| selected.is_some_and(|set| set.contains(&episode.id)))
+        .count();
+    let mut details = column![
+        text(info.title.clone()).wrapping(text::Wrapping::None),
+        text(l.with(
+            "season-summary",
+            [
+                ("name", info.title.clone()),
+                ("number", info.number.to_string()),
+                ("selected", selected_count.to_string()),
+                ("total", info.episodes.len().to_string()),
+            ],
+        ))
+        .size(12)
+        .style(muted),
+    ]
+    .spacing(4);
+    if info.episodes.len() > 1 {
+        details = details.push(
+            row![
+                theme::action(text(l.get("select-all")).size(11))
+                    .padding([4, 8])
+                    .on_press(Message::ToggleAllSeasonEpisodes(url.clone(), true)),
+                theme::action(text(l.get("select-none")).size(11))
+                    .padding([4, 8])
+                    .on_press(Message::ToggleAllSeasonEpisodes(url.clone(), false)),
+            ]
+            .spacing(6),
+        );
+    }
+    for episode in &info.episodes {
+        let included = selected.is_some_and(|set| set.contains(&episode.id));
+        let label = episode.number.map_or_else(
+            || episode.name.clone(),
+            |number| format!("E{number:02} · {}", episode.name),
+        );
+        let season_url = url.clone();
+        let id = episode.id.clone();
+        let duration = episode
+            .duration_secs
+            .map(format_media_duration)
+            .unwrap_or_default();
+        details = details.push(
+            row![
+                theme::check(included)
+                    .label(label)
+                    .on_toggle(move |_| {
+                        Message::ToggleSeasonEpisode(season_url.clone(), id.clone())
+                    })
+                    .width(Fill),
+                text(duration).size(11).style(muted),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(6),
+        );
+    }
+    container(
+        row![
+            text(l.get("season-input")).size(12).style(muted).width(152),
+            details.width(Fill),
+        ]
+        .spacing(8),
+    )
+    .clip(true)
+    .padding([6, 9])
+    .into()
+}
+
 fn add_dialog<'a>(app: &'a App, dialog: &'a crate::add::Dialog) -> Element<'a, Message> {
     let l = &app.strings;
     let mut choices = row![option(
@@ -1857,6 +1936,11 @@ fn add_dialog<'a>(app: &'a App, dialog: &'a crate::add::Dialog) -> Element<'a, M
         {
             return media_preview_row(l, dialog, url, info);
         }
+        if let Input::Http(url) = input
+            && let Some(Probe::Season(info)) = dialog.previews.get(url)
+        {
+            return season_preview_row(l, dialog, url, info);
+        }
         let (key, detail) = match input {
             Input::Http(url) => match dialog.previews.get(url) {
                 Some(Probe::File(name, bytes)) => (
@@ -1871,6 +1955,11 @@ fn add_dialog<'a>(app: &'a App, dialog: &'a crate::add::Dialog) -> Element<'a, M
                 Some(Probe::Media(_)) => ("media-input", String::new()),
                 Some(Probe::MediaMissingSidecar) => ("media-input", l.get("media-missing-sidecar")),
                 Some(Probe::MediaMissingFfmpeg) => ("media-input", l.get("media-missing-ffmpeg")),
+                Some(Probe::Season(_)) => ("season-input", String::new()),
+                Some(Probe::SeasonUnavailable) => {
+                    ("probe-unavailable", l.get("season-unavailable"))
+                }
+                Some(Probe::SeasonVerification) => ("waiting-user", l.get("season-verification")),
                 Some(Probe::Unavailable) => ("probe-unavailable", String::new()),
                 Some(Probe::Verification) => ("waiting-user", String::new()),
                 Some(Probe::AccountRequired) => ("hoster-input", l.get("hoster-token-required")),
@@ -1908,6 +1997,8 @@ fn add_dialog<'a>(app: &'a App, dialog: &'a crate::add::Dialog) -> Element<'a, M
             if app.preferences.browser_helper {
                 let key = match dialog.previews.get(url) {
                     Some(Probe::Verification) => Some(("open-verification", true)),
+                    Some(Probe::SeasonVerification) => Some(("analyze-in-browser", true)),
+                    Some(Probe::SeasonUnavailable) => Some(("analyze-in-browser", false)),
                     Some(Probe::Web(..)) => Some(("analyze-in-browser", false)),
                     _ => None,
                 };
@@ -1938,10 +2029,13 @@ fn add_dialog<'a>(app: &'a App, dialog: &'a crate::add::Dialog) -> Element<'a, M
     } else {
         let has_rich_preview = dialog.entries.iter().any(|entry| match entry {
             Input::Torrent(_) => true,
-            Input::Http(url) => matches!(dialog.previews.get(url), Some(Probe::Media(_))),
+            Input::Http(url) => matches!(
+                dialog.previews.get(url),
+                Some(Probe::Media(_) | Probe::Season(_))
+            ),
             _ => false,
         });
-        let preview_height = if has_rich_preview { 164 } else { 90 };
+        let preview_height = if has_rich_preview { 360 } else { 90 };
         theme::vertical(previews)
             .spacing(6)
             .height(preview_height)
@@ -2089,15 +2183,21 @@ fn add_dialog<'a>(app: &'a App, dialog: &'a crate::add::Dialog) -> Element<'a, M
                     theme::action(
                         row![
                             icon('\u{e13d}'),
-                            text(l.get(
-                                if dialog.page_candidates().next().is_some()
-                                    || dialog.imported_packages().next().is_some()
-                                {
-                                    "download-selected"
-                                } else {
-                                    "add"
-                                }
-                            ))
+                            text(
+                                l.get(
+                                    if dialog.page_candidates().next().is_some()
+                                        || dialog.imported_packages().next().is_some()
+                                        || dialog
+                                            .season_episodes
+                                            .values()
+                                            .any(|selected| !selected.is_empty())
+                                    {
+                                        "download-selected"
+                                    } else {
+                                        "add"
+                                    }
+                                )
+                            )
                         ]
                         .spacing(7)
                         .align_y(Alignment::Center)
