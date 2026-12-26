@@ -219,3 +219,111 @@ async fn cli_reroutes_streamingcommunity_watch_page_to_media_pipeline() -> TestR
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn cli_inspects_seasons_and_rejects_get_with_localized_selection_error() -> TestResult {
+    let server = TestServer::start().await?;
+    let temp = tempfile::tempdir()?;
+    let out_dir = temp.path().join("season-out");
+    fs::create_dir_all(&out_dir)?;
+    let payload = serde_json::json!({
+        "props": {
+            "title": { "name": "CLI Show" },
+            "loadedSeason": {
+                "number": 1,
+                "episodes": [
+                    { "id": 401, "number": 1, "name": "One", "duration": 10 },
+                    { "id": 402, "number": 2, "name": "Two", "duration": 11 }
+                ]
+            }
+        }
+    });
+    let body = format!(
+        "<html><body><div data-page=\"{}\"></div></body></html>",
+        html_attr(&payload)
+    );
+    let season_hits = Arc::new(Mutex::new(0_u32));
+    let _season = {
+        let hits = Arc::clone(&season_hits);
+        server.route("/it/titles/123-cli-show/season-1/", move |_| {
+            *locked(&hits) += 1;
+            Reply::html(body.clone())
+        })
+    };
+    let watch_hits = Arc::new(Mutex::new(0_u32));
+    let _watch = {
+        let hits = Arc::clone(&watch_hits);
+        server.route("/it/watch/123", move |_| {
+            *locked(&hits) += 1;
+            Reply::html("<html><body>not an episode download</body></html>")
+        })
+    };
+
+    for language in ["en", "it"] {
+        let inspected = timeout(
+            Duration::from_secs(20),
+            Command::new(env!("CARGO_BIN_EXE_ruscello-cli"))
+                .args(["--language", language, "inspect", &_season])
+                .env("RUSCELLO_LOG_DIR", temp.path().join("logs"))
+                .env("RUSCELLO_DATA_DIR", temp.path().join("data"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await??;
+        assert!(
+            inspected.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&inspected.stdout);
+        assert!(stdout.contains("CLI Show"));
+        assert!(stdout.contains("One"));
+        assert!(stdout.contains("Two"));
+        assert!(stdout.contains("e=401"));
+        assert!(stdout.contains("e=402"));
+        if language == "en" {
+            assert!(stdout.contains("Season CLI Show · S01 · 2"), "{stdout}");
+        } else {
+            assert!(stdout.contains("Stagione CLI Show · S01 · 2"), "{stdout}");
+        }
+    }
+    assert_eq!(*locked(&watch_hits), 0);
+    assert_eq!(*locked(&season_hits), 2);
+
+    for (language, expected) in [
+        (
+            "en",
+            "Select at least one episode from this season in the app before downloading.",
+        ),
+        (
+            "it",
+            "Seleziona almeno un episodio di questa stagione nell’app prima di scaricare.",
+        ),
+    ] {
+        let output = timeout(
+            Duration::from_secs(20),
+            Command::new(env!("CARGO_BIN_EXE_ruscello-cli"))
+                .args(["--language", language, "get", &_season, "--quiet", "-o"])
+                .arg(&out_dir)
+                .env("RUSCELLO_LOG_DIR", temp.path().join("logs"))
+                .env("RUSCELLO_DATA_DIR", temp.path().join("data"))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await??;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "stderr: {stderr}");
+        assert!(output.stdout.is_empty());
+    }
+    assert_eq!(*locked(&season_hits), 2, "get fetched the season HTML");
+    assert_eq!(
+        *locked(&watch_hits),
+        0,
+        "get resolved an episode watch page"
+    );
+    assert_eq!(fs::read_dir(&out_dir)?.count(), 0);
+    Ok(())
+}

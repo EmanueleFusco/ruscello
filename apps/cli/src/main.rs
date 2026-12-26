@@ -15,7 +15,7 @@ use ruscello_engine::{
     BandwidthContext, BrowserLocale, BrowserOptions, ChecksumAlgorithm, ContainerFile,
     DownloadOptions, DownloadProgress, EngineHandle, ExpectedChecksum, FtpCredentials,
     HttpDownloader, HttpError, ManifestKind, MediaEngine, MediaError, MediaInspection, MediaKind,
-    MediaRequest, MediaTransferJob, MediaWarning, PageAnalysis, ResolveError, Resolver,
+    MediaRequest, MediaTransferJob, MediaWarning, PageAnalysis, ResolveError, Resolver, Season,
     SidecarEndpoints, SidecarSettings, Url, is_dash_url, is_hls_url, is_manifest_url,
     prepare_http_download, sanitize_ftp_url,
 };
@@ -120,6 +120,9 @@ async fn run(mut arguments: Arguments, language: Language) -> anyhow::Result<Pat
     };
     let cancellation = arguments.options.cancellation.clone();
     let resolver = resolver()?;
+    if resolver.is_season_url(&arguments.url) {
+        return Err(ResolveError::SeasonSelectionRequired.into());
+    }
     let is_ftp = matches!(arguments.url.scheme(), "ftp" | "ftps");
     let transfer = async {
         if is_ftp {
@@ -390,6 +393,26 @@ fn format_inspection(messages: &messages::Messages, inspected: MediaInspection) 
     lines
 }
 
+fn format_season(messages: &messages::Messages, season: Season) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} {} · S{:02} · {}",
+        messages.season_heading,
+        season.title,
+        season.number,
+        season.episodes.len()
+    )];
+    for (index, episode) in season.episodes.into_iter().enumerate() {
+        let number = episode
+            .number
+            .map_or_else(|| (index + 1).to_string(), |number| number.to_string());
+        lines.push(format!(
+            "  {number}. {} - {}",
+            episode.name, episode.watch_url
+        ));
+    }
+    lines
+}
+
 async fn list_links(command: Command, language: Language) -> anyhow::Result<Vec<String>> {
     let messages = messages::get(language);
     match command {
@@ -399,19 +422,30 @@ async fn list_links(command: Command, language: Language) -> anyhow::Result<Vec<
             ytdlp,
             ffmpeg,
         } => {
+            let resolver = resolver()?;
+            let cancellation = Default::default();
+            if resolver.is_season_url(&url) {
+                let mut inspected = resolver.inspect_season(&url, &cancellation).await;
+                if browser && matches!(inspected, Err(ResolveError::VerificationRequired)) {
+                    resolver
+                        .verify(&url, browser_locale(language), &cancellation)
+                        .await?;
+                    inspected = resolver.inspect_season(&url, &cancellation).await;
+                }
+                let season = inspected?.ok_or(ResolveError::NoDownload)?;
+                return Ok(format_season(messages, season));
+            }
             let settings = sidecar_settings(ytdlp.clone(), ffmpeg);
             if is_manifest_url(&url) || ytdlp.is_some() {
                 let downloader = HttpDownloader::new()?;
                 let data_root = discovered_data_dir().unwrap_or_else(env::temp_dir);
                 let media = MediaEngine::new(downloader, data_root, SidecarEndpoints::default())?;
-                let resolver = resolver()?;
-                let cancel = Default::default();
                 let headers = resolver.session_headers(&url);
-                let inspected = media.inspect(&url, &headers, &settings, &cancel).await?;
+                let inspected = media
+                    .inspect(&url, &headers, &settings, &cancellation)
+                    .await?;
                 return Ok(format_inspection(messages, inspected));
             }
-            let resolver = resolver()?;
-            let cancellation = Default::default();
             if resolver.resolves_media_manifest(&url).await? {
                 let mut resolved = resolver.resolve(&url, &cancellation).await;
                 if browser && matches!(resolved, Err(ResolveError::VerificationRequired)) {
