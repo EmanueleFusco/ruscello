@@ -509,6 +509,18 @@ impl EngineHandle {
         Ok(self.resolver.inspect(url, cancellation).await?)
     }
 
+    pub fn is_season_url(&self, url: &crate::Url) -> bool {
+        self.resolver.is_season_url(url)
+    }
+
+    pub async fn inspect_season(
+        &self,
+        url: &crate::Url,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<crate::Season>, EngineError> {
+        Ok(self.resolver.inspect_season(url, cancellation).await?)
+    }
+
     pub async fn inspect_link_in_browser(
         &self,
         url: &crate::Url,

@@ -508,3 +508,137 @@ async fn plain_http_download_stays_out_of_the_media_and_post_processing_paths() 
     engine.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn season_selection_resolves_only_the_selected_episode_through_hls() -> TestResult {
+    let server = TestServer::start().await?;
+    let temp = tempfile::tempdir()?;
+    let dest = temp.path().join("downloads");
+    fs::create_dir_all(&dest)?;
+    let probe = server.route("/probe", |_| Reply::status(StatusCode::NOT_FOUND));
+    let origin = Url::parse(&probe)?.origin().ascii_serialization();
+
+    let season_payload = serde_json::json!({
+        "props": {
+            "title": { "name": "Test Show" },
+            "loadedSeason": {
+                "number": 2,
+                "episodes": [
+                    { "id": 301, "number": 1, "name": "Pilot", "duration": 10 },
+                    { "id": 302, "number": 2, "name": "Second", "duration": 11 }
+                ]
+            }
+        }
+    });
+    let season_body = format!(
+        "<html><body><div data-page=\"{}\"></div></body></html>",
+        html_attr(&season_payload)
+    );
+    let _season = server.route("/it/titles/123-test-show/season-2/", move |_| {
+        Reply::html(season_body.clone())
+    });
+
+    let watch_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let watch_payload = serde_json::json!({
+        "props": {
+            "embedUrl": "/it/iframe/season",
+            "scws_url": origin,
+            "title": { "name": "Test Show" },
+            "episode": {
+                "id": 301,
+                "name": "Pilot",
+                "number": 1,
+                "season": { "number": 2 }
+            }
+        }
+    });
+    let watch_body = format!(
+        "<html><body><div data-page=\"{}\"></div></body></html>",
+        html_attr(&watch_payload)
+    );
+    let _watch = {
+        let queries = Arc::clone(&watch_queries);
+        server.route("/it/watch/123", move |request| {
+            locked(&queries).push(request.uri.query().unwrap_or_default().to_owned());
+            Reply::html(watch_body.clone())
+        })
+    };
+    let _iframe = server.route("/it/iframe/season", |_| {
+        Reply::html("<html><body><iframe src=\"/embed/season\"></iframe></body></html>")
+    });
+    let _embed = server.route("/embed/season", |request| {
+        if !request.headers.contains_key(header::REFERER) {
+            return Reply::status(StatusCode::FORBIDDEN);
+        }
+        Reply::html(
+            "<html><body><script>window.masterPlaylist = { url: '/playlist/season', token: 'season-token', expires: 1900000000 };</script></body></html>",
+        )
+    });
+    let _master = server.route("/playlist/season", |_| {
+        Reply::bytes(
+            "application/vnd.apple.mpegurl",
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\n/sc/season/720.m3u8\n".to_vec(),
+        )
+    });
+    let _media = server.route("/sc/season/720.m3u8", |_| {
+        Reply::bytes(
+            "application/vnd.apple.mpegurl",
+            b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\n/sc/season/0.ts\n#EXT-X-ENDLIST\n"
+                .to_vec(),
+        )
+    });
+    let _segment = server.route("/sc/season/0.ts", |_| {
+        Reply::bytes("video/mp2t", b"SEASON-EPISODE".to_vec())
+    });
+
+    let engine =
+        EngineHandle::start(EngineOptions::new(temp.path().join("queue.db"), dest)).await?;
+    let season = engine
+        .inspect_season(&Url::parse(&_season)?, &CancellationToken::new())
+        .await?
+        .ok_or("missing season inspection")?;
+    let episode = season
+        .episodes
+        .iter()
+        .find(|episode| episode.id == "301")
+        .ok_or("missing selected episode")?;
+    assert!(locked(&watch_queries).is_empty());
+
+    let mut request = AddDownload::new(Source::Hoster {
+        url: episode.watch_url.clone(),
+    });
+    request.filename_hint = Some(episode.filename.clone());
+    request.output_filename = Some(episode.filename.clone());
+    request.media = Some(MediaRequest {
+        kind: MediaKind::Hls,
+        format_selector: Some("best".to_owned()),
+        title: Some(episode.name.clone()),
+        ..MediaRequest::default()
+    });
+    let mut events = engine.subscribe();
+    let id = engine.add(request).await?;
+    wait_for_status(&mut events, id, Status::Completed).await?;
+
+    let snapshot = engine.snapshot().await?;
+    let download = snapshot
+        .downloads
+        .iter()
+        .find(|download| download.id == id)
+        .ok_or("missing selected download")?;
+    assert!(matches!(download.source, Source::Hoster { .. }));
+    let completed = download
+        .completed_path
+        .as_ref()
+        .ok_or("missing completed episode")?;
+    assert_eq!(
+        completed.file_name().and_then(|name| name.to_str()),
+        Some("Test Show S02E01 Pilot.ts")
+    );
+    assert_eq!(fs::read(completed)?, b"SEASON-EPISODE");
+    let queries = locked(&watch_queries).clone();
+    assert!(!queries.is_empty());
+    assert!(queries.iter().all(|query| query.contains("e=301")));
+    assert!(!queries.iter().any(|query| query.contains("e=302")));
+    engine.shutdown().await?;
+    Ok(())
+}

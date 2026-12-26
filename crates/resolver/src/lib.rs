@@ -36,6 +36,7 @@ use reqwest::{
     cookie::CookieStore,
     header::{self, HeaderMap},
 };
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +53,8 @@ pub enum ResolveError {
     Browser(BrowserFailure),
     #[error("the page does not expose a supported download")]
     NoDownload,
+    #[error("select at least one episode from this season")]
+    SeasonSelectionRequired,
     #[error("the page or container exceeds the size limit")]
     TooLarge,
     #[error("the import file could not be read")]
@@ -114,6 +117,26 @@ pub enum ManifestKind {
     Hls,
 }
 
+/// A season collection inspected without resolving any of its episode manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Season {
+    pub title: String,
+    pub number: u64,
+    pub episodes: Vec<SeasonEpisode>,
+}
+
+/// One selectable episode. `watch_url` is always a watch-page URL; downloading
+/// resolves that URL again so short-lived stream tokens are never cached here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonEpisode {
+    pub id: String,
+    pub number: Option<u64>,
+    pub name: String,
+    pub duration_secs: Option<u64>,
+    pub watch_url: String,
+    pub filename: String,
+}
+
 #[derive(Clone)]
 pub struct Resolution {
     pub url: Url,
@@ -155,6 +178,14 @@ pub trait HostPlugin: fmt::Debug + Send + Sync {
 pub trait CrawlerPlugin: fmt::Debug + Send + Sync {
     fn matches(&self, url: &Url) -> bool;
     fn crawl<'a>(&'a self, ctx: &'a Context, url: &'a Url) -> ResolveFuture<'a, PageAnalysis>;
+}
+
+/// Collection plugins inspect a season page without turning it into a direct
+/// download. Episode watch URLs are deliberately left for later resolution.
+pub trait SeasonPlugin: fmt::Debug + Send + Sync {
+    fn name(&self) -> &str;
+    fn matches(&self, url: &Url) -> bool;
+    fn inspect<'a>(&'a self, ctx: &'a Context, url: &'a Url) -> ResolveFuture<'a, Season>;
 }
 
 pub trait AccountStore: fmt::Debug + Send + Sync {
@@ -215,6 +246,7 @@ pub struct Resolver {
     cookies: Arc<reqwest::cookie::Jar>,
     plugins: Vec<Arc<dyn HostPlugin>>,
     crawlers: Vec<Arc<dyn CrawlerPlugin>>,
+    season_plugins: Vec<Arc<dyn SeasonPlugin>>,
     recipes: Option<PathBuf>,
     browser: Option<Arc<dyn Browser>>,
     native_browser: Option<browser::NativeBrowser>,
@@ -234,6 +266,9 @@ impl Resolver {
                 .map(|plugin| Arc::new(plugin) as Arc<dyn HostPlugin>)
                 .collect(),
             crawlers: vec![Arc::new(IndexCrawler)],
+            season_plugins: vec![
+                Arc::new(plugins::StreamingCommunitySeason) as Arc<dyn SeasonPlugin>
+            ],
             recipes,
             browser: None,
             native_browser: None,
@@ -335,6 +370,11 @@ impl Resolver {
         self
     }
 
+    pub fn with_season_plugin(mut self, plugin: impl SeasonPlugin + 'static) -> Self {
+        self.season_plugins.insert(0, Arc::new(plugin));
+        self
+    }
+
     pub fn with_accounts(mut self, accounts: impl AccountStore + 'static) -> Self {
         self.accounts = Arc::new(accounts);
         self
@@ -345,6 +385,36 @@ impl Resolver {
             .iter()
             .find(|plugin| plugin.matches(url))
             .map(AsRef::as_ref)
+    }
+
+    /// Returns the collection plugin for a season URL, if one is registered.
+    pub fn season_plugin(&self, url: &Url) -> Option<&dyn SeasonPlugin> {
+        self.season_plugins
+            .iter()
+            .find(|plugin| plugin.matches(url))
+            .map(AsRef::as_ref)
+    }
+
+    pub fn is_season_url(&self, url: &Url) -> bool {
+        self.season_plugin(url).is_some()
+    }
+
+    /// Inspects only the season page and its episode metadata. No episode watch
+    /// URL or manifest is resolved during this operation (ADR-0017).
+    pub async fn inspect_season(
+        &self,
+        url: &Url,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Season>, ResolveError> {
+        http::validate(url)?;
+        let Some(plugin) = self.season_plugin(url) else {
+            return Ok(None);
+        };
+        let ctx = self.context(cancellation);
+        tokio::select! {
+            () = cancellation.cancelled() => Err(ResolveError::Cancelled),
+            result = plugin.inspect(&ctx, url) => result.map(Some),
+        }
     }
 
     /// Returns whether the matching plugin can resolve `url` to an adaptive media manifest.

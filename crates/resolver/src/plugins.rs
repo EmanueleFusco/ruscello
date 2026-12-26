@@ -12,7 +12,7 @@ use scraper::Html;
 
 use crate::{
     Context, CrawlerPlugin, HostPlugin, HosterLimits, ManifestKind, PageAnalysis, Resolution,
-    ResolveError, ResolveFuture, grabber, http,
+    ResolveError, ResolveFuture, Season, SeasonEpisode, SeasonPlugin, grabber, http,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +632,53 @@ pub(crate) async fn inspect_gofile(
     Ok(PageAnalysis::Page { title, candidates })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StreamingCommunitySeason;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeasonTarget {
+    title_id: String,
+    number: u64,
+}
+
+fn is_locale_segment(segment: &str) -> bool {
+    segment.len() == 2 && segment.bytes().all(|byte| byte.is_ascii_alphabetic())
+}
+
+/// Parses `[/locale/]titles/<id>-<slug>/season-<number>[/]` without relying on
+/// a particular mirror domain. Watch and direct-download paths cannot match.
+fn streaming_community_season_target(url: &Url) -> Option<SeasonTarget> {
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    let mut segments: Vec<&str> = url.path_segments()?.collect();
+    if segments.last().is_some_and(|segment| segment.is_empty()) {
+        segments.pop();
+    }
+    if segments
+        .first()
+        .is_some_and(|segment| is_locale_segment(segment))
+    {
+        segments.remove(0);
+    }
+    if segments.len() != 3 || segments[0] != "titles" {
+        return None;
+    }
+    let (title_id, slug) = segments[1].split_once('-')?;
+    if title_id.is_empty() || !title_id.bytes().all(|byte| byte.is_ascii_digit()) || slug.is_empty()
+    {
+        return None;
+    }
+    let number = segments[2].strip_prefix("season-")?;
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(SeasonTarget {
+        title_id: title_id.to_owned(),
+        number: number.parse().ok()?,
+    })
+}
+
 /// StreamingCommunity mirrors change domain often, so the plugin identifies the
 /// site by its watch-page path shape — `[/locale/]watch/<digits>[/]` on any
 /// host — instead of hard-coded domains (ADR-0016).
@@ -734,6 +781,126 @@ fn streaming_community_filename(
 
 fn normalise_whitespace(value: &str) -> String {
     value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn json_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|value| value.parse::<u64>().ok()))
+}
+
+fn streaming_community_watch_url(final_url: &Url, title_id: &str, episode_id: &str) -> Url {
+    let locale = final_url.path_segments().and_then(|mut segments| {
+        let first = segments.next()?;
+        is_locale_segment(first).then(|| first.to_owned())
+    });
+    let path = match locale {
+        Some(locale) => format!("/{locale}/watch/{title_id}"),
+        None => format!("/watch/{title_id}"),
+    };
+    let mut watch = final_url.clone();
+    watch.set_path(&path);
+    watch.set_query(None);
+    watch.set_fragment(None);
+    with_query(&watch, "e", episode_id)
+}
+
+/// Converts the Inertia `data-page` payload into a season collection. The
+/// payload's `duration` is minutes; `duration_secs` is kept for callers that
+/// already provide an explicit seconds value.
+fn parse_streaming_community_season(
+    body: &str,
+    final_url: &Url,
+    target: &SeasonTarget,
+) -> Option<Season> {
+    let document = Html::parse_document(body);
+    let selector = scraper::Selector::parse("[data-page]").ok()?;
+    document.select(&selector).find_map(|element| {
+        let value: serde_json::Value = serde_json::from_str(element.attr("data-page")?).ok()?;
+        let props = value.get("props")?.as_object()?;
+        let loaded = props.get("loadedSeason")?.as_object()?;
+        let episodes = loaded.get("episodes")?.as_array()?;
+        let title = props
+            .get("title")?
+            .get("name")?
+            .as_str()
+            .map(normalise_whitespace)
+            .filter(|title| !title.is_empty())?;
+        let number = loaded
+            .get("number")
+            .and_then(json_u64)
+            .unwrap_or(target.number);
+        let mut seen = std::collections::HashSet::new();
+        let episodes: Vec<SeasonEpisode> = episodes
+            .iter()
+            .filter_map(|episode| {
+                let id = query_value(episode.get("id")?)?.trim().to_owned();
+                if id.is_empty() {
+                    return None;
+                }
+                let name = episode
+                    .get("name")?
+                    .as_str()
+                    .map(normalise_whitespace)
+                    .filter(|name| !name.is_empty())?;
+                if !seen.insert(id.clone()) {
+                    return None;
+                }
+                let episode_number = episode.get("number").and_then(json_u64);
+                let duration_secs = episode.get("duration_secs").and_then(json_u64).or_else(|| {
+                    episode
+                        .get("duration")
+                        .and_then(json_u64)
+                        .and_then(|minutes| minutes.checked_mul(60))
+                });
+                let metadata = StreamingCommunityEpisode {
+                    identifier: Some(id.clone()),
+                    name: Some(name.clone()),
+                    number: episode_number,
+                    season: Some(number),
+                };
+                let filename = streaming_community_filename(Some(&title), Some(&metadata))
+                    .unwrap_or_else(|| name.clone());
+                let watch_url =
+                    streaming_community_watch_url(final_url, &target.title_id, &id).into();
+                Some(SeasonEpisode {
+                    id,
+                    number: episode_number,
+                    name,
+                    duration_secs,
+                    watch_url,
+                    filename,
+                })
+            })
+            .collect();
+        (!episodes.is_empty()).then_some(Season {
+            title,
+            number,
+            episodes,
+        })
+    })
+}
+
+async fn streaming_community_season(ctx: &Context, source: &Url) -> Result<Season, ResolveError> {
+    let target = streaming_community_season_target(source).ok_or(ResolveError::NoDownload)?;
+    let response = ctx.get(source.clone()).send().await?;
+    let final_url = response.url().clone();
+    let body = http::page(response).await?;
+    parse_streaming_community_season(&body, &final_url, &target).ok_or(ResolveError::NoDownload)
+}
+
+impl SeasonPlugin for StreamingCommunitySeason {
+    fn name(&self) -> &str {
+        "StreamingCommunity"
+    }
+
+    fn matches(&self, url: &Url) -> bool {
+        streaming_community_season_target(url).is_some()
+    }
+
+    fn inspect<'a>(&'a self, ctx: &'a Context, url: &'a Url) -> ResolveFuture<'a, Season> {
+        Box::pin(streaming_community_season(ctx, url))
+    }
 }
 
 /// Resolves a StreamingCommunity watch page to its tokenised HLS master
@@ -1655,6 +1822,174 @@ mod tests {
                 "{url} should not match"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_community_matches_season_paths_only() -> TestResult {
+        let resolver = Resolver::new(None)?;
+        for url in [
+            "https://mirror.example/titles/123-my-show/season-2",
+            "https://other-mirror.example/it/titles/123-my-show/season-2/",
+            "https://mirror.example/en/titles/123-my-show/season-10/?from=test",
+        ] {
+            assert!(resolver.is_season_url(&Url::parse(url)?), "{url}");
+        }
+        for url in [
+            "https://mirror.example/watch/123",
+            "https://mirror.example/it/watch/123",
+            "https://mirror.example/titles/123-/season-2",
+            "https://mirror.example/titles/abc-my-show/season-2",
+            "https://mirror.example/titles/123-my-show/season-",
+            "https://mirror.example/titles/123-my-show/other-2",
+            "https://mirror.example/titles/123-my-show/season-2/extra",
+            "https://mirror.example/titles/123-my-show/season-2//",
+            "https://mirror.example/file/123",
+            "ftp://mirror.example/titles/123-my-show/season-2",
+        ] {
+            assert!(!resolver.is_season_url(&Url::parse(url)?), "{url}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn season_payload_filters_deduplicates_and_builds_watch_urls() -> TestResult {
+        let target = streaming_community_season_target(&Url::parse(
+            "https://source.example/titles/123-my-show/season-2",
+        )?)
+        .ok_or("missing season target")?;
+        let final_url = Url::parse("https://final.example/it/titles/123-my-show/season-2/")?;
+        let payload = serde_json::json!({
+            "props": {
+                "title": { "name": "My Show" },
+                "loadedSeason": {
+                    "number": 2,
+                    "episodes": [
+                        { "id": 101, "number": 1, "name": "" },
+                        { "id": 101, "number": 1, "name": "Pilot", "duration": 42 },
+                        { "id": 101, "number": 1, "name": "Duplicate", "duration": 42 },
+                        { "number": 2, "name": "Missing ID" },
+                        { "id": 102, "number": 2, "name": "" },
+                        { "id": "103", "number": "2", "name": "Second", "duration": "43" },
+                        { "id": 104, "name": "Unnumbered" }
+                    ]
+                }
+            }
+        });
+        let body = format!(
+            "<html><body><div data-page=\"{}\"></div></body></html>",
+            html_attr(&payload)
+        );
+        let season =
+            parse_streaming_community_season(&body, &final_url, &target).ok_or("missing season")?;
+        assert_eq!(season.title, "My Show");
+        assert_eq!(season.number, 2);
+        assert_eq!(season.episodes.len(), 3);
+        let first = &season.episodes[0];
+        assert_eq!(first.id, "101");
+        assert_eq!(first.number, Some(1));
+        assert_eq!(first.name, "Pilot");
+        assert_eq!(first.duration_secs, Some(42 * 60));
+        assert_eq!(first.filename, "My Show S02E01 Pilot");
+        let watch = Url::parse(&first.watch_url)?;
+        assert_eq!(
+            watch.origin().ascii_serialization(),
+            final_url.origin().ascii_serialization()
+        );
+        assert_eq!(watch.path(), "/it/watch/123");
+        assert_eq!(watch.query(), Some("e=101"));
+        assert_eq!(season.episodes[1].id, "103");
+        assert_eq!(season.episodes[1].duration_secs, Some(43 * 60));
+        assert_eq!(season.episodes[2].filename, "My Show Unnumbered");
+        let encoded = serde_json::to_string(&season)?;
+        let decoded: Season = serde_json::from_str(&encoded)?;
+        assert_eq!(decoded, season);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn season_inspection_does_not_resolve_episode_watch_pages() -> TestResult {
+        let server = TestServer::start().await?;
+        let payload = serde_json::json!({
+            "props": {
+                "title": { "name": "Local Show" },
+                "loadedSeason": {
+                    "number": 1,
+                    "episodes": [
+                        { "id": 201, "number": 1, "name": "One", "duration": 10 },
+                        { "id": 202, "number": 2, "name": "Two", "duration": 11 }
+                    ]
+                }
+            }
+        });
+        let body = format!(
+            "<html><body><div data-page=\"{}\"></div></body></html>",
+            html_attr(&payload)
+        );
+        let _season = server.route("/it/titles/123-local-show/season-1/", move |_| {
+            Reply::html(body.clone())
+        });
+        let watch_hits = Arc::new(Mutex::new(0_u32));
+        let _watch = {
+            let hits = Arc::clone(&watch_hits);
+            server.route("/it/watch/123", move |_| {
+                *locked(&hits) += 1;
+                Reply::status(StatusCode::OK)
+            })
+        };
+        let resolver = Resolver::new(None)?;
+        let season = resolver
+            .inspect_season(&Url::parse(&_season)?, &CancellationToken::new())
+            .await?
+            .ok_or("missing inspected season")?;
+        assert_eq!(season.episodes.len(), 2);
+        assert_eq!(*locked(&watch_hits), 0);
+        assert!(
+            resolver
+                .inspect_season(
+                    &Url::parse("https://mirror.example/watch/123")?,
+                    &CancellationToken::new(),
+                )
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn season_inspection_reports_empty_and_verification_pages() -> TestResult {
+        let server = TestServer::start().await?;
+        let empty = serde_json::json!({
+            "props": {
+                "title": { "name": "Empty Show" },
+                "loadedSeason": { "number": 1, "episodes": [] }
+            }
+        });
+        let empty_body = format!(
+            "<html><body><div data-page=\"{}\"></div></body></html>",
+            html_attr(&empty)
+        );
+        let _empty = server.route("/titles/123-empty-show/season-1/", move |_| {
+            Reply::html(empty_body.clone())
+        });
+        let _challenge = server.route("/it/titles/123-challenge-show/season-1/", |_| {
+            Reply::html(
+                "<html><body><script>window._cf_chl_opt = {};</script></body></html>".to_owned(),
+            )
+        });
+        let resolver = Resolver::new(None)?;
+        assert!(matches!(
+            resolver
+                .inspect_season(&Url::parse(&_empty)?, &CancellationToken::new(),)
+                .await,
+            Err(ResolveError::NoDownload)
+        ));
+        assert!(matches!(
+            resolver
+                .inspect_season(&Url::parse(&_challenge)?, &CancellationToken::new(),)
+                .await,
+            Err(ResolveError::VerificationRequired)
+        ));
         Ok(())
     }
 
