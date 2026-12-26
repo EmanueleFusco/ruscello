@@ -70,6 +70,11 @@ rather than cluttering toolbars.
    *Other files*, *Media*, and *Linked pages*. Hover over a score to see how it was calculated. Imported
    packages keep their names, and **Download selected** queues the checked entries. Media streams (HLS,
    DASH, and optional `yt-dlp` sites) offer quality/format and playlist item selection directly in Add.
+   Recognized season pages show a localized **Season episodes** list with episode checkboxes, selected/total
+   counts, and **Select all** / **Select none** actions. All episodes are selected initially; an empty selection
+   disables **Download selected**, even when other inputs are present. Loading, unavailable, and verification
+   states are shown in the row, with **Analyze in browser** available for verification where supported. Each
+   selected episode is queued as an independent hoster/HLS download with its own episode filename.
 4. Choose a category and destination or use the automatic defaults. **Start immediately** is on by default.
    Advanced options include max connections, bandwidth limit, and expected checksum.
 

@@ -3,6 +3,12 @@
 Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), following
 [Semantic Versioning](https://semver.org/). Versions follow `0.<milestone>.x` until the 1.0 release.
 
+## [Unreleased]
+
+### Added
+
+- StreamingCommunity season-page support: locale-aware, domain-independent season recognition and offline metadata inspection without resolving episode manifests; GUI episode selection with select-all/none, empty-selection blocking, verification/error states, deduplication, and English/Italian strings; independent `Source::Hoster` HLS downloads for selected episodes; localized CLI season inspection and explicit-selection errors for `get` (ADR-0017).
+
 ## [1.2.0] - 2026-12-17
 
 ### Added

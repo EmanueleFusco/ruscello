@@ -88,6 +88,31 @@ input URL / free text
   `<config>/recipes/` are loaded in filename order on the next resolution or inspection. The CLI accepts
   `RUSCELLO_RECIPES_DIR` as a directory override.
 
+### Season collection inspection
+
+Season pages use a separate `SeasonPlugin` contract rather than `HostPlugin::resolve`/`Resolution` (ADR-0017).
+The flow is:
+
+```text
+season URL → SeasonPlugin::inspect → Season { title, number, episodes }
+                                      │
+                                      ├─ CLI inspect: list episode watch URLs
+                                      └─ GUI: explicit episode selection
+                                                   │
+                                                   ▼
+                         AddDownload(Source::Hoster { watch URL }, HLS MediaRequest)
+                                                   │
+                                                   ▼
+                         existing watch resolution → ADR-0016 media reroute
+```
+
+Inspection fetches only the season page and its metadata. It does not fetch episode watch pages or manifests,
+and it does not cache stream tokens. The engine exposes `is_season_url` and `inspect_season` wrappers so the GUI
+uses only the engine/core boundary. The GUI defaults to all episodes, supports individual and all/none selection,
+blocks empty selections, and deduplicates requests. Every selected episode is queued independently with its watch
+URL, filename hints, and an HLS `best` request so each attempt re-resolves fresh tokens. CLI `get` rejects a season
+with a localized explicit-selection error instead of downloading its HTML.
+
 ```toml
 [recipe]
 name = "xfilesharing-generic"

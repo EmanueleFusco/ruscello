@@ -323,6 +323,11 @@ Inspired by JDownloader (host/decrypter plugins, LinkGrabber).
     `.torrent`/`.metalink`/`.m3u` containers; automatic deduplication.
 - [x] **M5.7 Hoster accounts** (premium/login credentials) stored in the OS keyring (`keyring` crate), never in
       plaintext in SQLite.
+- [x] **M5.8 Season collection inspection** for StreamingCommunity: recognize locale-aware season URLs without
+      hard-coded domains, inspect episode metadata without resolving episode manifests, and expose selectable
+      episodes in the GUI. Selected episodes are queued independently through `Source::Hoster` and the existing
+      HLS media pipeline; CLI `inspect` lists them and `get` requires explicit GUI selection. See
+      [ADR-0017](adr/0017-season-collection-inspection.md).
 
 Browser-assisted verification, browser recipe execution, and resource capture use the M6 helper.
 Gofile's official Premium API requires a user token for listing public shares. Stream transfers are covered by M7.
@@ -330,7 +335,8 @@ Gofile's official Premium API requires a user token for listing public shares. S
 ### Definition of Done — M5
 Offline fixture tests for every plugin; LinkGrabber scoring benchmark across a corpus of ≥ 30 saved pages with
 expected targets (true target ranked in top 3 in ≥ 90% of cases); end-to-end test: batch of 20
-fuckingfast-like pages served by `ruscello-testkit` → all files downloaded and verified.
+fuckingfast-like pages served by `ruscello-testkit` → all files downloaded and verified. Season fixtures cover
+metadata parsing and no episode resolution during inspection, plus a selected-episode HLS integration test.
 Live network tests isolated behind the `live-tests` feature flag, never required in default CI.
 
 ---
